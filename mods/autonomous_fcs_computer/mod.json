@@ -1,0 +1,9 @@
+{
+  "apiVersion": 1,
+  "id": "autonomous_fcs_computer",
+  "name": "AEGIS 全自动火控电脑",
+  "version": "4.0.1",
+  "description": "AEGIS 信息化火炮指挥系统 v4.0.1：160×112 渐进式原生 BVH CAD 3D 模型（滚轮缩放/轮廓折痕描边/X光内构/最近点选与跨目标选位记忆）、默认单发+可编辑连发数与持续开火/停火按钮（F10）、FSR/DLSS 炮镜自校准、实时通视敌军黄/红/绿染色、全地面载具武器组/发射器、自动驾驶起步保护与 GitHub 联网自动更新。",
+  "defaultEnabled": true,
+  "dependencies": []
+}

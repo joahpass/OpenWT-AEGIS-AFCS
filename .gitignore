@@ -1,0 +1,8 @@
+*.zip
+*.tmp
+SHA256SUMS.txt
+__pycache__/
+*.py[cod]
+user_prefs.json
+.DS_Store
+Thumbs.db

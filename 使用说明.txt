@@ -1,0 +1,52 @@
+OpenWT 2.63 AEGIS 全自动火控电脑 v4.0.1 独立安装包
+========================================================================
+GitHub 仓库：https://github.com/joahpass/OpenWT-AEGIS-AFCS
+最新版本发布：https://github.com/joahpass/OpenWT-AEGIS-AFCS/releases/latest
+
+一、适用版本与包含内容
+------------------------------------------------------------------------
+- 适用版本：OpenWT 1.0.1（客户端 2.63.x），不适用于 WOP/WTO 或官方在线客户端。
+- 包含模组：autonomous_fcs_computer v4.0.1（AEGIS 信息化火炮指挥系统）
+  - 160x112 渐进式原生 BVH CAD 3D 模型（滚轮缩放 0.65x~2.80x / 轮廓折痕描边 / X光内构 / 最近存活内构点选）
+  - 6 枚快捷选位按钮（智能/车顶/弹药/炮闩/首下/动力）与跨目标/跨重启选位记忆
+  - 默认单发 + 可编辑连发数 + 持续开火/停火按钮（F10）
+  - FSR/DLSS 炮镜标记自校准与炮镜锁定防抖
+  - 实时通视敌军黄/红/绿染色、可攻击热区、自动驾驶起步防误接管保护
+  - 18 项菜单选项持久化记忆（user_prefs.json，更新模组时自动保留）
+  - GitHub Releases 联网自动更新（含 SHA-256 校验）
+
+二、一键安装
+------------------------------------------------------------------------
+1. 解压本压缩包到任意位置。
+2. 确保已完全退出游戏（aces.exe）与 OpenWT 启动器（OpenWT.exe / 启动器.exe）。
+3. 双击 `一键安装.bat`（纯 ASCII 包装 + PowerShell 启动器，兼容英文/中文 Windows）：
+   - 会自动扫描所有盘符前两层查找 OpenWT 目录；未找到时可将游戏根目录（或 OpenWT.exe）拖入窗口回车，或输入 B 弹窗选择。
+   - [1] 一键安装 / 更新（默认，直接回车）
+   - [2] 干跑校验（仅检查与测试重打包，不改动游戏文件）
+   - [3] 卸载并恢复安装前原版文件
+   - [4] 联网检查并自动更新到 GitHub 最新版
+4. 安装过程会自动将原版 `gui.vromfs.bin` 与 `game.vromfs.bin` 备份至 `work\afcs-backups\`，不会覆盖原有其他模组设置或 `manifests\published.json`。
+
+三、联网自动更新
+------------------------------------------------------------------------
+- 任选其一即可检查并自动更新到 GitHub 最新版（自动校验 SHA256SUMS.txt 并保留 user_prefs.json）：
+  1) 双击解压包里的 `一键联网更新.bat`
+  2) 双击 `一键安装.bat` 选择 [4]
+  3) 双击游戏目录内的 `Mod\autonomous_fcs_computer\一键联网更新.bat`（删掉解压包后仍可用）
+
+四、开关与卸载恢复
+------------------------------------------------------------------------
+- 日常启停：打开 `启动器.exe` -> 「模组管理」中可直接开关 `autonomous_fcs_computer`。
+- 完全卸载：退出游戏与启动器后，双击 `一键卸载恢复.bat`（或在 `一键安装.bat` 中选择 `[3]`），工具会校验 SHA-256 后从 `work\afcs-backups\` 还原原版封包，移除 `Mod\autonomous_fcs_computer`，并从 `Mod\config.json` 移除本模组项（保留其他模组设置）。
+
+五、更新 OpenWT 注意事项
+------------------------------------------------------------------------
+在安装 OpenWT 官方 `.openwt` 差分更新包前，请先执行一次卸载恢复还原原版封包，完成 OpenWT 更新后再重新运行 `一键安装.bat` 即可重新捕获新版本基线并完成安装。
+
+六、命令行调用（可选）
+------------------------------------------------------------------------
+  .\runtime\python\python.exe -B -X utf8 .\installer\install_openwt_afcs.py --root "<OpenWT目录>" --dry-run
+  .\runtime\python\python.exe -B -X utf8 .\installer\install_openwt_afcs.py --root "<OpenWT目录>" --install
+  .\runtime\python\python.exe -B -X utf8 .\installer\install_openwt_afcs.py --root "<OpenWT目录>" --uninstall
+  .\runtime\python\python.exe -B -X utf8 .\installer\update_openwt_afcs.py --root "<OpenWT目录>" --check-only
+  .\runtime\python\python.exe -B -X utf8 .\installer\update_openwt_afcs.py --root "<OpenWT目录>"
