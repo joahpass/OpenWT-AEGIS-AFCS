@@ -1,9 +1,9 @@
 {
   "mod_id": "autonomous_fcs_computer",
-  "version": "4.0.1",
-  "tag": "v4.0.1",
+  "version": "4.0.2",
+  "tag": "v4.0.2",
   "repo": "joahpass/OpenWT-AEGIS-AFCS",
-  "asset_name": "OpenWT_AEGIS_AFCS_v4.0.1.zip",
+  "asset_name": "OpenWT_AEGIS_AFCS_v4.0.2.zip",
   "checksum_asset": "SHA256SUMS.txt",
-  "notes": "160x112 高清 3D 建模与滚轮缩放、选位记忆、持续开火、FSR/DLSS 炮镜自校准、自动驾驶起步保护、纯 ASCII 安装器与 GitHub 联网自动更新"
+  "notes": "升级跨语言安装器：全盘任意非系统目录 2 层深度自动查找 OpenWT.exe（如 D:\\YOUXI\\1OWT）、未自动找到时自动弹出系统文件选择框、并通过 %SystemRoot% 绝对路径调用 PowerShell 5.1"
 }

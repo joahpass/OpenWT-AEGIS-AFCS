@@ -11,18 +11,28 @@ try {
   [Console]::InputEncoding = [System.Text.Encoding]::UTF8
 } catch {}
 
-if ($Mode -eq 'uninstall') {
-  $Host.UI.RawUI.WindowTitle = 'OpenWT 2.63 AEGIS 全自动火控电脑 一键卸载恢复工具'
-} elseif ($Mode -eq 'update') {
-  $Host.UI.RawUI.WindowTitle = 'OpenWT 2.63 AEGIS 全自动火控电脑 联网自动更新工具'
-} else {
-  $Host.UI.RawUI.WindowTitle = 'OpenWT 2.63 AEGIS 全自动火控电脑 一键安装工具'
-}
-
 $PackDir = Split-Path -Parent $PSScriptRoot
 $InstallerPy = Join-Path $PSScriptRoot 'install_openwt_afcs.py'
 $UpdaterPy = Join-Path $PSScriptRoot 'update_openwt_afcs.py'
 $RequireGui = ($Mode -ne 'uninstall')
+
+$PackVersion = '4.0.2'
+foreach ($vp in @((Join-Path $PackDir 'version.json'), (Join-Path $PackDir 'mods\autonomous_fcs_computer\mod.json'))) {
+  if (Test-Path -LiteralPath $vp -PathType Leaf) {
+    try {
+      $vd = Get-Content -LiteralPath $vp -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($vd.version) { $PackVersion = [string]$vd.version; break }
+    } catch {}
+  }
+}
+
+if ($Mode -eq 'uninstall') {
+  $Host.UI.RawUI.WindowTitle = "OpenWT 2.63 AEGIS 全自动火控电脑 v$PackVersion 一键卸载恢复工具"
+} elseif ($Mode -eq 'update') {
+  $Host.UI.RawUI.WindowTitle = "OpenWT 2.63 AEGIS 全自动火控电脑 v$PackVersion 联网自动更新工具"
+} else {
+  $Host.UI.RawUI.WindowTitle = "OpenWT 2.63 AEGIS 全自动火控电脑 v$PackVersion 一键安装工具"
+}
 
 function Normalize-RootPath {
   param([string]$Raw)
@@ -79,40 +89,66 @@ function Find-OpenWtRoot {
     return ''
   }
 
+  # 1. Preset or pack relative directories
   foreach ($rel in @($PresetRoot, $PackDir, (Split-Path -Parent $PackDir), (Split-Path -Parent (Split-Path -Parent $PackDir)))) {
     $hit = & $tryDir $rel
     if ($hit -ne '') { return $hit }
   }
 
-  $drives = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -match '^[A-Z]:\\$' }
+  # 2. Scan ALL non-system folders up to 2 levels deep on every ready fixed drive
+  $skipNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+  foreach ($s in @(
+    'Windows', 'Program Files', 'Program Files (x86)', 'ProgramData', 'Users',
+    '$Recycle.Bin', 'System Volume Information', 'Recovery', 'PerfLogs',
+    'MSOCache', 'Config.Msi', 'Intel', 'AMD', 'NVIDIA', 'WindowsApps', 'OneDriveTemp'
+  )) { [void]$skipNames.Add($s) }
+
+  $drives = [System.IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady }
   foreach ($drv in $drives) {
-    $lvl1 = Get-ChildItem -LiteralPath $drv.Root -Directory -ErrorAction SilentlyContinue |
-      Where-Object { $_.Name -match 'OpenWT|WarThunderOffline' }
+    $lvl1 = Get-ChildItem -LiteralPath $drv.RootDirectory.FullName -Directory -ErrorAction SilentlyContinue
     foreach ($d1 in $lvl1) {
+      if ($skipNames.Contains($d1.Name) -or $d1.Name.StartsWith('$')) { continue }
       $hit = & $tryDir $d1.FullName
       if ($hit -ne '') { return $hit }
-      $lvl2 = Get-ChildItem -LiteralPath $d1.FullName -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match 'OpenWT|WarThunderOffline' }
+      $lvl2 = Get-ChildItem -LiteralPath $d1.FullName -Directory -ErrorAction SilentlyContinue
       foreach ($d2 in $lvl2) {
+        if ($d2.Name.StartsWith('$')) { continue }
         $hit = & $tryDir $d2.FullName
         if ($hit -ne '') { return $hit }
       }
     }
   }
+
+  # 3. Also check Desktop and Downloads (1 level deep)
+  if ($env:USERPROFILE) {
+    foreach ($uf in @('Desktop', 'Downloads')) {
+      $up = Join-Path $env:USERPROFILE $uf
+      if (-not (Test-Path -LiteralPath $up -PathType Container)) { continue }
+      $subs = Get-ChildItem -LiteralPath $up -Directory -ErrorAction SilentlyContinue
+      foreach ($sd in $subs) {
+        $hit = & $tryDir $sd.FullName
+        if ($hit -ne '') { return $hit }
+      }
+    }
+  }
+
   return ''
 }
 
-function Pick-FolderDialog {
+function Pick-OpenWtDialog {
   try {
     Add-Type -AssemblyName System.Windows.Forms | Out-Null
-    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-    $dlg.Description = '请选择包含 OpenWT.exe 的 OpenWT 游戏根目录'
-    $dlg.ShowNewFolderButton = $false
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.Title = '请选择 OpenWT 游戏目录中的 OpenWT.exe'
+    $dlg.Filter = 'OpenWT 主程序 (OpenWT.exe)|OpenWT.exe|所有文件 (*.*)|*.*'
+    $dlg.FileName = 'OpenWT.exe'
+    $dlg.CheckFileExists = $true
+    $dlg.Multiselect = $false
     if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-      return $dlg.SelectedPath
+      return $dlg.FileName
     }
   } catch {
-    Write-Host '[提示] 无法打开文件夹选择窗口，请直接拖入目录或粘贴路径。' -ForegroundColor Yellow
+    Write-Host '[提示] 无法弹出文件选择窗口，请直接拖入目录或粘贴路径。' -ForegroundColor Yellow
   }
   return ''
 }
@@ -124,17 +160,33 @@ if (-not (Test-Path -LiteralPath $InstallerPy -PathType Leaf)) {
 }
 
 $GameRoot = Find-OpenWtRoot -NeedGui $RequireGui
+$autoOpenedDialog = $false
 
 while ([string]::IsNullOrWhiteSpace($GameRoot)) {
+  if (-not $autoOpenedDialog -and [Environment]::UserInteractive -and $AutoChoice -eq '') {
+    $autoOpenedDialog = $true
+    Write-Host '未能自动找到 OpenWT 目录，正在弹出选择窗口，请选中 OpenWT.exe ...' -ForegroundColor Yellow
+    $picked = Pick-OpenWtDialog
+    if (-not [string]::IsNullOrWhiteSpace($picked)) {
+      $cand = Normalize-RootPath $picked
+      $miss = Get-OpenWtMissing -Dir $cand -NeedGui $RequireGui
+      if ($miss.Count -eq 0) {
+        $GameRoot = $cand
+        break
+      }
+      Write-Host ("[错误] 所选位置无效：{0}（缺少：{1}）" -f $cand, ($miss -join ', ')) -ForegroundColor Red
+    }
+  }
+
   Write-Host ''
   Write-Host '未能自动找到 OpenWT 游戏目录。' -ForegroundColor Yellow
   Write-Host '请将含 OpenWT.exe 的游戏根目录（或 OpenWT.exe 本身）拖入此窗口后按回车；'
-  Write-Host '也可以输入 B 并按回车以弹出文件夹选择窗口：'
+  Write-Host '也可以输入 B 并按回车以弹出窗口选择 OpenWT.exe：'
   $rawInput = Read-Host '>'
   if ($null -eq $rawInput) { exit 1 }
   $trimmed = $rawInput.Trim()
   if ($trimmed -ieq 'b') {
-    $trimmed = Pick-FolderDialog
+    $trimmed = Pick-OpenWtDialog
     if ([string]::IsNullOrWhiteSpace($trimmed)) { continue }
   }
   $cand = Normalize-RootPath $trimmed
@@ -152,7 +204,7 @@ $exitCode = 0
 if ($Mode -eq 'uninstall') {
   Write-Host ''
   Write-Host '================================================================='
-  Write-Host '  OpenWT 2.63 AEGIS 全自动火控电脑 一键卸载恢复'
+  Write-Host "  OpenWT 2.63 AEGIS 全自动火控电脑 v$PackVersion 一键卸载恢复"
   Write-Host "  目标目录：$GameRoot"
   Write-Host '================================================================='
   Write-Host '  卸载前请确保已退出游戏与启动器！'
@@ -168,7 +220,7 @@ if ($Mode -eq 'uninstall') {
 } elseif ($Mode -eq 'update') {
   Write-Host ''
   Write-Host '================================================================='
-  Write-Host '  OpenWT 2.63 AEGIS 全自动火控电脑 GitHub 联网自动更新'
+  Write-Host "  OpenWT 2.63 AEGIS 全自动火控电脑 v$PackVersion GitHub 联网自动更新"
   Write-Host "  目标目录：$GameRoot"
   Write-Host '================================================================='
   Write-Host '  更新前请确保已退出游戏与启动器！'
@@ -184,8 +236,8 @@ if ($Mode -eq 'uninstall') {
 } else {
   Write-Host ''
   Write-Host '================================================================='
-  Write-Host '  OpenWT 2.63 AEGIS 全自动火控电脑 v4.0.1 一键安装工具'
-  Write-Host '  包含：autonomous_fcs_computer v4.0.1（支持 GitHub 联网更新）'
+  Write-Host "  OpenWT 2.63 AEGIS 全自动火控电脑 v$PackVersion 一键安装工具"
+  Write-Host "  包含：autonomous_fcs_computer v$PackVersion（支持 GitHub 联网更新）"
   Write-Host "  目标目录：$GameRoot"
   Write-Host '================================================================='
   Write-Host '  安装或卸载前请确保已退出游戏与启动器！'
