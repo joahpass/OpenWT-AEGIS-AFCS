@@ -19,6 +19,7 @@ let TJ_PI = 3.14159265
 struct TjProps
   valid : bool
   seq : int
+  shellSeq : int
   horizR : float
   startY : float
   tgtY : float
@@ -34,14 +35,21 @@ struct TjProps
   para : float[24]
   shellCnt : int
   sf : float[4]
+  sr : float[4]
   se : float[4]
+  stf : float[4]
+  sel : float[4]
   sh : bool[4]
+  sy : float[4]
+  hasSy : bool[4]
   fontId : int
   fontSize : int
 
 struct TjAnim
   inited : bool
   seq : int
+  shellSeq : int
+  shellAt : float
   lastHorizR : float
   prev : float[24]
   cur : float[24]
@@ -58,6 +66,7 @@ var private g_tj : TjAnim
 def setup_afcs_traj(props : Properties&; var storage : TjProps&)
   storage.valid = props |> getBool("valid", false)
   storage.seq = props |> getInt("seq", 0)
+  storage.shellSeq = props |> getInt("shellSeq", 0)
   storage.horizR = props |> getFloat("horizR", 0.0)
   storage.startY = props |> getFloat("startY", 0.0)
   storage.tgtY = props |> getFloat("tgtY", 0.0)
@@ -76,8 +85,13 @@ def setup_afcs_traj(props : Properties&; var storage : TjProps&)
   storage.shellCnt = clamp(props |> getInt("shellCnt", 0), 0, 4)
   for i in range(4)
     storage.sf[i] = props |> getFloat("sf{i}", 0.0)
+    storage.sr[i] = props |> getFloat("sr{i}", 0.0)
     storage.se[i] = props |> getFloat("se{i}", 0.0)
+    storage.stf[i] = props |> getFloat("stf{i}", 0.0)
+    storage.sel[i] = props |> getFloat("sel{i}", 0.0)
     storage.sh[i] = props |> getBool("sh{i}", false)
+    storage.sy[i] = props |> getFloat("sy{i}", 0.0)
+    storage.hasSy[i] = props |> getBool("hasSy{i}", false)
   storage.fontId = props |> getFontId()
   storage.fontSize = props |> getInt("fontSize", 11)
 
@@ -128,6 +142,7 @@ def draw_afcs_traj(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate 
   var dt = 0.016
   if g_tj.lastT > 0.0 && now < g_tj.lastT - 0.5
     g_tj.seqAt = now
+    g_tj.shellAt = now
     g_tj.morphAt = now - 1.0
     g_tj.revealAt = now - 1.0
     g_tj.lastT = now
@@ -155,9 +170,16 @@ def draw_afcs_traj(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate 
     g_tj.seq = data.seq
     g_tj.seqAt = now
     g_tj.lastHorizR = data.horizR
-    if !g_tj.inited
+    if !g_tj.inited || bigJump
       needSnap = true
+    if !g_tj.inited
+      g_tj.shellSeq = data.shellSeq
+      g_tj.shellAt = now
     g_tj.inited = true
+  // Decoupled shell stream sync (20Hz updates never restart parabola morph/reveal!)
+  if data.shellSeq != g_tj.shellSeq
+    g_tj.shellSeq = data.shellSeq
+    g_tj.shellAt = now
 
   // displayed arc = morph(prev -> cur)
   let me = tj_ease((now - g_tj.morphAt) / 0.32)
@@ -166,16 +188,25 @@ def draw_afcs_traj(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate 
     disp[i] = g_tj.prev[i] + (g_tj.cur[i] - g_tj.prev[i]) * me
 
   // ---- vertical scale (smoothed) -------------------------------------------------
+  let sinceShell = clamp(now - g_tj.shellAt, 0.0, 0.45)
   var lo = min(data.startY, data.tgtY)
   var hi = max(max(data.startY, data.tgtY), data.apexY)
   for i in range(32)
     lo = min(lo, data.terr[i])
     hi = max(hi, max(data.terr[i], data.hard[i]))
   for i in range(24)
+    lo = min(lo, disp[i])
     hi = max(hi, disp[i])
-  let span0 = max(18.0, hi - lo)
-  let wantMin = lo - span0 * 0.08
-  let wantMax = hi + span0 * 0.16
+  for si in range(data.shellCnt)
+    if data.hasSy[si]
+      let totT = max(0.05, data.stf[si] > 0.02 ? data.stf[si] : data.tof)
+      let etaNow = totT - (data.sel[si] + sinceShell)
+      if etaNow > -0.05
+        lo = min(lo, data.sy[si])
+        hi = max(hi, data.sy[si])
+  let span0 = max(10.0, hi - lo)
+  let wantMin = lo - span0 * 0.10
+  let wantMax = hi + span0 * 0.22
   if needSnap
     g_tj.minY = wantMin
     g_tj.maxY = wantMax
@@ -229,12 +260,11 @@ def draw_afcs_traj(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate 
   let datumY = y1 - clamp((data.startY - minY) / spanY, 0.0, 1.0) * ph
   ctx |> render_line_dashed(float2(x0, datumY), float2(x1, datumY), px1 * 3.0, px1 * 4.0, px1, tj_add(140.0, 200.0, 255.0, 0.10))
 
-  // ---- terrain cross-section ------------------------------------------------------
+  // ---- terrain cross-section (full 31 segments matching outline) ------------------
   let terrFill = tj_col(30.0, 46.0, 46.0, 0.92)
   let hardFill = tj_col(58.0, 68.0, 86.0, 0.82)
-  var ti = 0
-  while ti < 31
-    let tj = min(ti + 2, 31)
+  for ti in range(31)
+    let tj = ti + 1
     let fa = float(ti) / 31.0
     let fb = float(tj) / 31.0
     let xa = x0 + pw * fa
@@ -256,7 +286,6 @@ def draw_afcs_traj(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate 
       quad4[2] = float2(xb, yb)
       quad4[3] = float2(xa, ya)
       ctx |> render_poly(quad4, hardFill)
-    ti += 2
   var edge : array<float2>
   edge |> resize(32)
   for i in range(32)
@@ -283,39 +312,49 @@ def draw_afcs_traj(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate 
     let fr = posF - float(i0)
     let yv = disp[i0] + (disp[i1] - disp[i0]) * fr
     arc[i] = float2(x0 + pw * f, y1 - clamp((yv - minY) / spanY, 0.0, 1.0) * ph)
-  // revealed sub-polyline
+  // revealed sub-polyline (reuses single tmpArc buffer; skips copy when reveal >= 1.0)
   let revN = clamp(int(reveal * float(nArc)), 1, nArc)
-  var shown : array<float2>
-  shown |> resize(revN + 1)
-  for i in range(revN + 1)
-    shown[i] = arc[i]
-  if revN < nArc
+  let partialReveal = revN < nArc
+  var revEndPt = arc[revN]
+  if partialReveal
     let rf = reveal * float(nArc) - float(revN)
-    shown[revN] = arc[revN] + (arc[revN + 1] - arc[revN]) * clamp(rf, 0.0, 1.0)
-  ctx |> render_line_aa(shown, false, px1 * 7.0, float2(0.0, 0.0), tj_add(arcR, arcG, arcB, 0.10))
-  ctx |> render_line_aa(shown, false, px1 * 3.4, float2(0.0, 0.0), tj_add(arcR, arcG, arcB, 0.16))
+    revEndPt = arc[revN] + (arc[revN + 1] - arc[revN]) * clamp(rf, 0.0, 1.0)
+  var tmpArc : array<float2>
+  if partialReveal
+    tmpArc |> resize(revN + 1)
+    for i in range(revN)
+      tmpArc[i] = arc[i]
+    tmpArc[revN] = revEndPt
+    ctx |> render_line_aa(tmpArc, false, px1 * 7.0, float2(0.0, 0.0), tj_add(arcR, arcG, arcB, 0.10))
+    ctx |> render_line_aa(tmpArc, false, px1 * 3.4, float2(0.0, 0.0), tj_add(arcR, arcG, arcB, 0.16))
+  else
+    ctx |> render_line_aa(arc, false, px1 * 7.0, float2(0.0, 0.0), tj_add(arcR, arcG, arcB, 0.10))
+    ctx |> render_line_aa(arc, false, px1 * 3.4, float2(0.0, 0.0), tj_add(arcR, arcG, arcB, 0.16))
   if blocked && data.blockFrac > 0.02 && data.blockFrac < 0.98
     let bIdx = clamp(int(data.blockFrac * float(nArc)), 1, nArc)
     if bIdx < revN
-      var solid : array<float2>
-      solid |> resize(bIdx + 1)
+      tmpArc |> resize(bIdx + 1)
       for i in range(bIdx + 1)
-        solid[i] = arc[i]
-      ctx |> render_line_aa(solid, false, px1 * 1.9, float2(0.0, 0.0), tj_col(arcR, arcG, arcB, 1.0))
-      var rest : array<float2>
-      rest |> resize(revN - bIdx + 1)
-      for i in range(bIdx, revN + 1)
-        rest[i - bIdx] = shown[i]
-      ctx |> render_line_aa(rest, false, px1 * 1.4, float2(0.0, 0.0), tj_col(arcR, arcG, arcB, 0.35))
+        tmpArc[i] = arc[i]
+      ctx |> render_line_aa(tmpArc, false, px1 * 1.9, float2(0.0, 0.0), tj_col(arcR, arcG, arcB, 1.0))
+      let restLen = revN - bIdx + 1
+      tmpArc |> resize(restLen)
+      for i in range(bIdx, revN)
+        tmpArc[i - bIdx] = arc[i]
+      tmpArc[restLen - 1] = revEndPt
+      ctx |> render_line_aa(tmpArc, false, px1 * 1.4, float2(0.0, 0.0), tj_col(arcR, arcG, arcB, 0.35))
+    elif partialReveal
+      ctx |> render_line_aa(tmpArc, false, px1 * 1.9, float2(0.0, 0.0), tj_col(arcR, arcG, arcB, 1.0))
     else
-      ctx |> render_line_aa(shown, false, px1 * 1.9, float2(0.0, 0.0), tj_col(arcR, arcG, arcB, 1.0))
+      ctx |> render_line_aa(arc, false, px1 * 1.9, float2(0.0, 0.0), tj_col(arcR, arcG, arcB, 1.0))
+  elif partialReveal
+    ctx |> render_line_aa(tmpArc, false, px1 * 1.9, float2(0.0, 0.0), tj_col(arcR, arcG, arcB, 1.0))
   else
-    ctx |> render_line_aa(shown, false, px1 * 1.9, float2(0.0, 0.0), tj_col(arcR, arcG, arcB, 1.0))
+    ctx |> render_line_aa(arc, false, px1 * 1.9, float2(0.0, 0.0), tj_col(arcR, arcG, arcB, 1.0))
   // reveal head spark
   if reveal < 1.0
-    let hp = shown[revN]
-    ctx |> render_ellipse_aa(hp, float2(px1 * 5.0, px1 * 5.0), 0.0, E3DCOLOR(0x00000000), tj_add(arcR, arcG, arcB, 0.35))
-    ctx |> render_ellipse_aa(hp, float2(px1 * 2.0, px1 * 2.0), 0.0, E3DCOLOR(0x00000000), tj_col(255.0, 255.0, 255.0, 1.0))
+    ctx |> render_ellipse_aa(revEndPt, float2(px1 * 5.0, px1 * 5.0), 0.0, E3DCOLOR(0x00000000), tj_add(arcR, arcG, arcB, 0.35))
+    ctx |> render_ellipse_aa(revEndPt, float2(px1 * 2.0, px1 * 2.0), 0.0, E3DCOLOR(0x00000000), tj_col(255.0, 255.0, 255.0, 1.0))
 
   let fade = clamp((reveal - 0.55) / 0.45, 0.0, 1.0)
 
@@ -326,15 +365,24 @@ def draw_afcs_traj(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate 
       apexI = i
   if fade > 0.01 && apexI > 1 && apexI < nArc - 1
     let ap = arc[apexI]
-    let apexBase = min(y1, datumY)
-    ctx |> render_line_dashed(float2(ap.x, ap.y + (ctx |> hdpx(4.0))), float2(ap.x, apexBase), px1 * 2.0, px1 * 3.0, px1, tj_add(arcR, arcG, arcB, 0.28 * fade))
-    let dr = ctx |> hdpx(3.2)
-    quad4[0] = float2(ap.x, ap.y - dr)
-    quad4[1] = float2(ap.x + dr, ap.y)
-    quad4[2] = float2(ap.x, ap.y + dr)
-    quad4[3] = float2(ap.x - dr, ap.y)
-    ctx |> render_poly(quad4, tj_col(255.0, 255.0, 255.0, 0.95 * fade))
-    tj_text(ctx, fctx, ap.x, ap.y - float(fontSz) - (ctx |> hdpx(6.0)), "+{int(floor(data.apexRelM + 0.5))}m", tj_col(210.0, 222.0, 236.0, 0.95 * fade), 0.5)
+    let chordY = arc[0].y + (arc[nArc].y - arc[0].y) * (float(apexI) / float(nArc))
+    let bulgePx = chordY - ap.y
+    if bulgePx >= (ctx |> hdpx(8.0)) && data.apexRelM >= 2.0
+      let apexBase = min(y1, datumY)
+      ctx |> render_line_dashed(float2(ap.x, ap.y + (ctx |> hdpx(4.0))), float2(ap.x, apexBase), px1 * 2.0, px1 * 3.0, px1, tj_add(arcR, arcG, arcB, 0.28 * fade))
+      let dr = ctx |> hdpx(3.2)
+      quad4[0] = float2(ap.x, ap.y - dr)
+      quad4[1] = float2(ap.x + dr, ap.y)
+      quad4[2] = float2(ap.x, ap.y + dr)
+      quad4[3] = float2(ap.x - dr, ap.y)
+      ctx |> render_poly(quad4, tj_col(255.0, 255.0, 255.0, 0.95 * fade))
+      let apTxtY = max(oy + px1 * 2.0, ap.y - float(fontSz) - (ctx |> hdpx(6.0)))
+      tj_text(ctx, fctx, ap.x, apTxtY, "+{int(floor(data.apexRelM + 0.5))}m", tj_col(210.0, 222.0, 236.0, 0.95 * fade), 0.5)
+    else
+      let mp = arc[nArc / 2]
+      let flatLbl = data.apexRelM >= 1.0 ? "+{int(floor(data.apexRelM + 0.5))}m" : "平射"
+      let mpTxtY = max(oy + px1 * 2.0, mp.y - float(fontSz) - (ctx |> hdpx(6.0)))
+      tj_text(ctx, fctx, mp.x, mpTxtY, flatLbl, tj_col(196.0, 214.0, 232.0, 0.88 * fade), 0.5)
 
   // ---- muzzle: hull + barrel aligned with the departure angle ------------------------
   let m0 = arc[0]
@@ -350,24 +398,29 @@ def draw_afcs_traj(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate 
   ctx |> render_line_aa(seg, false, px1 * 2.0, float2(0.0, 0.0), tj_col(74.0, 227.0, 255.0, 1.0))
   ctx |> render_rectangle_aa(float2(m0.x - (ctx |> hdpx(6.0)), m0.y - (ctx |> hdpx(1.5))), float2(m0.x + (ctx |> hdpx(6.0)), m0.y + (ctx |> hdpx(3.5))), px1, tj_col(74.0, 227.0, 255.0, 1.0), tj_col(14.0, 46.0, 58.0, 0.95))
 
-  // ---- target + impact angle wedge ---------------------------------------------------
+  // ---- target + impact angle wedge (guarded for flat/uphill fast shots) --------------
   let tp = arc[nArc]
   let tq = arc[nArc - 2]
   let backAng = atan2(tq.y - tp.y, tq.x - tp.x)
   let wedgeR = ctx |> hdpx(18.0)
   if fade > 0.01
-    var fan : array<float2>
-    fan |> resize(10)
-    fan[0] = tp
-    let aStart = backAng < 0.0 ? -TJ_PI : TJ_PI
-    for i in range(9)
-      let a = aStart + (backAng - aStart) * (float(i) / 8.0)
-      fan[i + 1] = float2(tp.x + cos(a) * wedgeR, tp.y + sin(a) * wedgeR)
-    ctx |> render_poly(fan, tj_col(255.0, 202.0, 75.0, 0.16 * fade))
-    seg[0] = tp
-    seg[1] = float2(tp.x - wedgeR * 1.25, tp.y)
-    ctx |> render_line_aa(seg, false, px1, float2(0.0, 0.0), tj_col(255.0, 202.0, 75.0, 0.55 * fade))
-    tj_text(ctx, fctx, tp.x - wedgeR * 1.35, tp.y - float(fontSz) - (ctx |> hdpx(4.0)), "{int(floor(data.impactDeg + 0.5))}°", tj_col(255.0, 214.0, 120.0, 0.95 * fade), 1.0)
+    let lblY = clamp(tp.y - float(fontSz) - (ctx |> hdpx(4.0)), oy + px1 * 2.0, y1 - float(fontSz))
+    if data.impactDeg >= 2.0 && tq.y < tp.y - px1
+      var fan : array<float2>
+      fan |> resize(10)
+      fan[0] = tp
+      let aStart = -TJ_PI
+      let aEnd = clamp(backAng, -TJ_PI, -0.5 * TJ_PI)
+      for i in range(9)
+        let a = aStart + (aEnd - aStart) * (float(i) / 8.0)
+        fan[i + 1] = float2(tp.x + cos(a) * wedgeR, tp.y + sin(a) * wedgeR)
+      ctx |> render_poly(fan, tj_col(255.0, 202.0, 75.0, 0.16 * fade))
+      seg[0] = tp
+      seg[1] = float2(tp.x - wedgeR * 1.25, tp.y)
+      ctx |> render_line_aa(seg, false, px1, float2(0.0, 0.0), tj_col(255.0, 202.0, 75.0, 0.55 * fade))
+      tj_text(ctx, fctx, tp.x - wedgeR * 1.35, lblY, "{int(floor(data.impactDeg + 0.5))}°", tj_col(255.0, 214.0, 120.0, 0.95 * fade), 1.0)
+    else
+      tj_text(ctx, fctx, tp.x - (ctx |> hdpx(9.0)), lblY, "平射", tj_col(255.0, 214.0, 120.0, 0.85 * fade), 1.0)
   let tr = ctx |> hdpx(4.6)
   quad4[0] = float2(tp.x, tp.y - tr)
   quad4[1] = float2(tp.x + tr, tp.y)
@@ -391,45 +444,50 @@ def draw_afcs_traj(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate 
     seg[1] = float2(bp.x + xr, bp.y - xr)
     ctx |> render_line_aa(seg, false, px1 * 1.8, float2(0.0, 0.0), tj_col(255.0, 90.0, 101.0, 1.0))
 
-  // ---- shells in flight: extrapolated every frame ----------------------------------------
-  let sinceSetup = max(0.0, now - g_tj.seqAt)
+  // ---- shells in flight: extrapolated at 144Hz via 50ms-lookahead velocity --------
   for si in range(data.shellCnt)
-    let eta0 = max(0.0, data.se[si])
+    let totT = max(0.05, data.stf[si] > 0.02 ? data.stf[si] : data.tof)
     let f0 = clamp(data.sf[si], 0.0, 1.0)
     let hit = data.sh[si]
-    var f = f0
-    if eta0 > 0.02
-      f = f0 + (1.0 - f0) * clamp(sinceSetup / eta0, 0.0, 1.0)
-    let etaNow = eta0 - sinceSetup
+    let elapNow = data.sel[si] + sinceShell
+    let etaNow = totT - elapNow
+    let f = elapNow >= totT ? 1.0 : clamp(f0 + data.sr[si] * sinceShell, 0.0, 1.0)
     let posF = clamp(f, 0.0, 1.0) * 23.0
     let i0 = clamp(int(floor(posF)), 0, 23)
     let i1 = min(23, i0 + 1)
-    let yv = disp[i0] + (disp[i1] - disp[i0]) * (posF - float(i0))
+    let curveYAtF = disp[i0] + (disp[i1] - disp[i0]) * (posF - float(i0))
+    let useRealY = data.hasSy[si]
+    let dyOff = useRealY ? (data.sy[si] - curveYAtF) : 0.0
+    let shellY = useRealY ? data.sy[si] : curveYAtF
     let hx = x0 + pw * f
-    let hy = y1 - clamp((yv - minY) / spanY, 0.0, 1.0) * ph
+    let hy = y1 - clamp((shellY - minY) / spanY, 0.0, 1.0) * ph
     let sR = hit ? 56.0 : 255.0
     let sG = hit ? 232.0 : 202.0
     let sB = hit ? 160.0 : 75.0
     if etaNow > -0.05 && f < 0.999
-      // fading comet trail
+      // speed-scaled fading comet trail (keeps fast <1s APFSDS shells unmistakably readable!)
+      let stepF = clamp(0.022 / max(0.35, totT), 0.012, 0.045)
       var prevPt = float2(hx, hy)
       for tk in range(6)
-        let tf = max(0.0, f - 0.014 * float(tk + 1))
+        let tf = max(0.0, f - stepF * float(tk + 1))
         let tPos = clamp(tf, 0.0, 1.0) * 23.0
         let j0 = clamp(int(floor(tPos)), 0, 23)
         let j1 = min(23, j0 + 1)
-        let ty = disp[j0] + (disp[j1] - disp[j0]) * (tPos - float(j0))
+        let baseTy = disp[j0] + (disp[j1] - disp[j0]) * (tPos - float(j0))
+        let offW = (f > 0.02) ? clamp(tf / f, 0.0, 1.0) : 1.0
+        let ty = baseTy + dyOff * offW
         let pt = float2(x0 + pw * tf, y1 - clamp((ty - minY) / spanY, 0.0, 1.0) * ph)
         seg[0] = prevPt
         seg[1] = pt
-        ctx |> render_line_aa(seg, false, px1 * (2.6 - 0.3 * float(tk)), float2(0.0, 0.0), tj_add(sR, sG, sB, 0.85 - 0.13 * float(tk)))
+        ctx |> render_line_aa(seg, false, px1 * (2.8 - 0.32 * float(tk)), float2(0.0, 0.0), tj_add(sR, sG, sB, 0.90 - 0.13 * float(tk)))
         prevPt = pt
-      ctx |> render_ellipse_aa(float2(hx, hy), float2(px1 * 6.0, px1 * 6.0), 0.0, E3DCOLOR(0x00000000), tj_add(sR, sG, sB, 0.30))
+      ctx |> render_ellipse_aa(float2(hx, hy), float2(px1 * 6.0, px1 * 6.0), 0.0, E3DCOLOR(0x00000000), tj_add(sR, sG, sB, 0.34))
       ctx |> render_ellipse_aa(float2(hx, hy), float2(px1 * 2.6, px1 * 2.6), 0.0, E3DCOLOR(0x00000000), tj_col(255.0, 255.0, 255.0, 1.0))
       let etaTxt = hit ? "命中" : "{int(max(0.0, etaNow))}.{int(max(0.0, etaNow) * 10.0) % 10}s"
-      tj_text(ctx, fctx, hx, hy - float(fontSz) - (ctx |> hdpx(7.0)), etaTxt, tj_col(sR, sG, sB, 1.0), 0.5)
-    elif etaNow > -0.6
+      let lblY = max(oy + px1 * 2.0, hy - float(fontSz) - (ctx |> hdpx(7.0)))
+      tj_text(ctx, fctx, hx, lblY, etaTxt, tj_col(sR, sG, sB, 1.0), 0.5)
+    elif etaNow > -0.60
       // impact burst at the target
-      let e = clamp(-etaNow / 0.6, 0.0, 1.0)
+      let e = clamp(-etaNow / 0.60, 0.0, 1.0)
       let rad = (ctx |> hdpx(4.0)) + (ctx |> hdpx(16.0)) * tj_ease(e)
       ctx |> render_ellipse_aa(tp, float2(rad, rad), px1 * 1.6, tj_add(sR, sG, sB, 0.9 * (1.0 - e)), E3DCOLOR(0x00000000))

@@ -1,35 +1,35 @@
-OpenWT 2.63 AEGIS 全自动火控电脑 v4.0.1 独立安装包
+OpenWT 2.63 AEGIS 全自动火控电脑 v4.1.0 独立安装包
 ========================================================================
 GitHub 仓库：https://github.com/joahpass/OpenWT-AEGIS-AFCS
 最新版本发布：https://github.com/joahpass/OpenWT-AEGIS-AFCS/releases/latest
 
-一、适用版本与包含内容
+一、适用版本与核心更新（v4.1.0）
 ------------------------------------------------------------------------
 - 适用版本：OpenWT 1.0.1（客户端 2.63.x），不适用于 WOP/WTO 或官方在线客户端。
-- 包含模组：autonomous_fcs_computer v4.0.1（AEGIS 信息化火炮指挥系统）
-  - 160x112 渐进式原生 BVH CAD 3D 模型（滚轮缩放 0.65x~2.80x / 轮廓折痕描边 / X光内构 / 最近存活内构点选）
-  - 6 枚快捷选位按钮（智能/车顶/弹药/炮闩/首下/动力）与跨目标/跨重启选位记忆
-  - 默认单发 + 可编辑连发数 + 持续开火/停火按钮（F10）
-  - FSR/DLSS 炮镜标记自校准与炮镜锁定防抖
-  - 实时通视敌军黄/红/绿染色、可攻击热区、自动驾驶起步防误接管保护
-  - 18 项菜单选项持久化记忆（user_prefs.json，更新模组时自动保留）
-  - GitHub Releases 联网自动更新（含 SHA-256 校验）
+- 包含模组：autonomous_fcs_computer v4.1.0（AEGIS 信息化火炮指挥系统）
+  - 突击虎（380mm_sprgr4581）等有动力火箭精确刚体弹道与马赫阻力曲线（17 字段弹道库）
+  - 消除瞄准来回摇摆：防饱和条件积分、机械限位防卡滞、无炮塔突击炮 PD 转向/停稳制动
+  - 统计与校准分离（清统计/清校准）及防漏计，对称 4 列统计卡片
+  - 帧率与 2D/3D 渲染优化：解算/武器缓存、飞行弹药增量 RK2、拖拽防闪烁 3D、2D 真实高度
+  - LOS 核验精细威胁圈（瞄准我）、M 地图 22px 精准点选与悬停高亮、可折叠 Aegis v3.2 设置抽屉
+  - 0 延迟 WASD/刹车手动接管、18 项设置持久化（user_prefs.json）
+  - 国内镜像加速联网自动更新：多镜像 + jsDelivr CDN 并发测速、自动回退失效本地代理、双重 SHA-256 校验
 
 二、一键安装
 ------------------------------------------------------------------------
 1. 解压本压缩包到任意位置。
 2. 确保已完全退出游戏（aces.exe）与 OpenWT 启动器（OpenWT.exe / 启动器.exe）。
 3. 双击 `一键安装.bat`（纯 ASCII 包装 + PowerShell 启动器，兼容英文/中文 Windows）：
-   - 会自动扫描所有盘符前两层查找 OpenWT 目录；未找到时可将游戏根目录（或 OpenWT.exe）拖入窗口回车，或输入 B 弹窗选择。
+   - 会自动扫描所有盘符前两层查找 OpenWT 目录；未找到时自动弹出选择框，也可拖入根目录回车。
    - [1] 一键安装 / 更新（默认，直接回车）
    - [2] 干跑校验（仅检查与测试重打包，不改动游戏文件）
    - [3] 卸载并恢复安装前原版文件
-   - [4] 联网检查并自动更新到 GitHub 最新版
+   - [4] 联网检查并自动更新（支持国内镜像加速）
 4. 安装过程会自动将原版 `gui.vromfs.bin` 与 `game.vromfs.bin` 备份至 `work\afcs-backups\`，不会覆盖原有其他模组设置或 `manifests\published.json`。
 
-三、联网自动更新
+三、联网自动更新（兼顾国内网络）
 ------------------------------------------------------------------------
-- 任选其一即可检查并自动更新到 GitHub 最新版（自动校验 SHA256SUMS.txt 并保留 user_prefs.json）：
+- 任选其一即可检查并自动更新到 GitHub 最新版（内置 gh-proxy.org / gh-proxy.com / ghproxy.net / ghfast.top / edgeone.gh-proxy.com 与 jsDelivr CDN，自动校验 SHA-256 并保留 user_prefs.json）：
   1) 双击解压包里的 `一键联网更新.bat`
   2) 双击 `一键安装.bat` 选择 [4]
   3) 双击游戏目录内的 `Mod\autonomous_fcs_computer\一键联网更新.bat`（删掉解压包后仍可用）
@@ -48,5 +48,9 @@ GitHub 仓库：https://github.com/joahpass/OpenWT-AEGIS-AFCS
   .\runtime\python\python.exe -B -X utf8 .\installer\install_openwt_afcs.py --root "<OpenWT目录>" --dry-run
   .\runtime\python\python.exe -B -X utf8 .\installer\install_openwt_afcs.py --root "<OpenWT目录>" --install
   .\runtime\python\python.exe -B -X utf8 .\installer\install_openwt_afcs.py --root "<OpenWT目录>" --uninstall
+  .\runtime\python\python.exe -B -X utf8 .\installer\update_openwt_afcs.py --root "<OpenWT目录>" --list-mirrors
   .\runtime\python\python.exe -B -X utf8 .\installer\update_openwt_afcs.py --root "<OpenWT目录>" --check-only
   .\runtime\python\python.exe -B -X utf8 .\installer\update_openwt_afcs.py --root "<OpenWT目录>"
+  .\runtime\python\python.exe -B -X utf8 .\installer\update_openwt_afcs.py --root "<OpenWT目录>" --mirror direct
+  .\runtime\python\python.exe -B -X utf8 .\installer\update_openwt_afcs.py --root "<OpenWT目录>" --no-proxy
+  .\runtime\python\python.exe -B -X utf8 .\installer\update_openwt_afcs.py --root "<OpenWT目录>" --proxy http://127.0.0.1:7890

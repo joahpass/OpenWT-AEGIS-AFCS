@@ -80,6 +80,16 @@ def _to_str(val, default: str = "") -> str:
     return str(val).strip()
 
 
+def _to_bool(val, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    return str(val).strip().lower() in ("true", "1", "yes", "on")
+
+
 def _fmt_num(x: float, ndigits: int = 5) -> str:
     r = round(float(x), ndigits)
     if r == 0.0:
@@ -107,30 +117,152 @@ def crawl() -> dict:
     )
 
     def extract_rocket(rsec, parent_params: dict, fallback_name: str):
-        rparams = {pk: pv for pk, pv in _iter_entries(rsec) if not hasattr(pv, "items")}
+        rparams = {}
+        rsubs: dict[str, list] = defaultdict(list)
+        for pk, pv in _iter_entries(rsec):
+            if hasattr(pv, "items"):
+                rsubs[pk].append(pv)
+            else:
+                rparams[pk] = pv
         name = _to_str(rparams.get("bulletName") or parent_params.get("bulletName") or fallback_name)
         if not name:
             return
+        btype = _to_str(rparams.get("bulletType") or parent_params.get("bulletType"))
         cal = _to_float(rparams.get("caliber") or parent_params.get("caliber"))
         mass = _to_float(rparams.get("mass") or parent_params.get("mass"))
+        if mass <= 0.05:
+            mass = 25.0
         mass_end = _to_float(rparams.get("massEnd"), mass)
-        start_spd = _to_float(rparams.get("startSpeed") or rparams.get("speed") or parent_params.get("speed"))
+        if mass_end <= 0.05:
+            mass_end = mass
+        if "useStartSpeed" in rparams and not _to_bool(rparams.get("useStartSpeed"), True):
+            start_spd = 0.0
+        else:
+            start_spd = _to_float(rparams.get("startSpeed") if "startSpeed" in rparams else (rparams.get("speed") or parent_params.get("speed")))
         end_spd = _to_float(rparams.get("endSpeed") or rparams.get("maxSpeed"), start_spd)
         max_spd = _to_float(rparams.get("maxSpeed"), end_spd)
         force = _to_float(rparams.get("force"))
         time_fire = _to_float(rparams.get("timeFire"))
+        force1 = _to_float(rparams.get("force1"))
+        time_fire1 = _to_float(rparams.get("timeFire1"))
+        mass_end1 = _to_float(rparams.get("massEnd1"), mass_end)
+        if mass_end1 <= 0.05:
+            mass_end1 = mass_end
+        fire_delay = _to_float(rparams.get("fireDelay"))
+
+        # Handle propulsion0 multi-impulse blocks (e.g. Pantsir 57E6/95Ya6, FK-2000, Aster 30, SPYDER)
+        if force <= 1.0 and "propulsion0" in rsubs:
+            p0 = rsubs["propulsion0"][0]
+            impulses = []
+            for ik, iv in _iter_entries(p0):
+                if hasattr(iv, "items") and ik.startswith("impulse"):
+                    ip = {pk: pv for pk, pv in _iter_entries(iv) if not hasattr(pv, "items")}
+                    m_suffix = re.search(r"(\d+)$", ik)
+                    idx = int(m_suffix.group(1)) if m_suffix else 999
+                    impulses.append((idx, ip))
+            impulses.sort(key=lambda x: x[0])
+            stage = 0
+            cur_mass = mass
+            for _idx, ip in impulses:
+                i_force = _to_float(ip.get("force"))
+                i_time = _to_float(ip.get("time"))
+                i_mend = _to_float(ip.get("massEnd"), 0.0)
+                i_mlost = _to_float(ip.get("massLost"), 0.0)
+                next_mass = i_mend if i_mend > 0.05 else (max(0.05, cur_mass - i_mlost) if i_mlost > 0.0 else cur_mass)
+                if i_force > 1.0 and i_time > 0.0:
+                    if stage == 0:
+                        force = i_force
+                        time_fire = i_time
+                        mass_end = next_mass
+                        mass_end1 = next_mass
+                        stage = 1
+                    elif stage == 1:
+                        force1 = i_force
+                        time_fire1 = i_time
+                        mass_end1 = next_mass
+                        stage = 2
+                    cur_mass = next_mass
+                elif i_force <= 1.0 and i_time <= 0.001:
+                    # Booster jettison mass drop
+                    if stage == 1:
+                        mass_end1 = next_mass
+                    elif stage == 0:
+                        mass_end = next_mass
+                        mass_end1 = next_mass
+                    cur_mass = next_mass
+
         cxk = _to_float(rparams.get("CxK"))
         cx = _to_float(rparams.get("Cx"))
         drag_cx = _to_float(rparams.get("dragCx"))
         eff_cx = cxk if cxk > 0.005 else (cx if cx > 0.005 else (drag_cx if drag_cx > 0.005 else 0.0))
-        if eff_cx <= 0.005 and force <= 10.0 and max_spd <= 15.0:
+        if eff_cx <= 0.005 and force <= 10.0 and force1 <= 10.0 and max_spd <= 15.0:
             return
         if cal <= 0.005:
             cal = 0.125
-        if mass <= 0.05:
-            mass = 25.0
-        if mass_end <= 0.05:
-            mass_end = mass
+
+        # Guidance extraction
+        gt = _to_str(rparams.get("guidanceType")).lower()
+        operated = _to_bool(rparams.get("operated"), False)
+        auto_aiming = _to_bool(rparams.get("autoAiming"), False)
+        has_los_ap = False
+        beam_rider = _to_bool(rparams.get("isBeamRider"), False)
+        cross_mult = 0.0
+        ctrl_range_max = 0.0
+        if "guidance" in rsubs:
+            gblk = rsubs["guidance"][0]
+            gp = {}
+            gsubs = {}
+            for gk, gv in _iter_entries(gblk):
+                if hasattr(gv, "items"):
+                    gsubs[gk] = gv
+                else:
+                    gp[gk] = gv
+            ctrl_range_max = _to_float(gp.get("controlRangeMax"))
+            if _to_bool(gp.get("beamRider"), False):
+                beam_rider = True
+            if "lineOfSightAutopilot" in gsubs:
+                has_los_ap = True
+                ap = {ak: av for ak, av in _iter_entries(gsubs["lineOfSightAutopilot"]) if not hasattr(av, "items")}
+                cross_mult = _to_float(ap.get("crossDistToReqCrossVelMult"), 3.0)
+
+        if gt == "saclos" or has_los_ap or (operated and auto_aiming):
+            guid_mode = 2
+            if cross_mult <= 0.1:
+                cross_mult = 3.0
+        elif operated and not auto_aiming and not gt:
+            guid_mode = 3
+        elif force > 10.0 or force1 > 10.0 or time_fire > 0.01:
+            guid_mode = 1
+        else:
+            guid_mode = 0
+
+        max_dist = max(_to_float(rparams.get("rangeMax")), _to_float(rparams.get("maxDistance")), ctrl_range_max)
+        length = _to_float(rparams.get("length"))
+        if length <= 0.05:
+            length = 4.0 * cal
+        if "distFromCmToStab" in rparams:
+            dist_stab = _to_float(rparams.get("distFromCmToStab"), 0.3 * length)
+        else:
+            dist_stab = 0.3 * length
+        raw_wdk = rparams.get("WdK")
+        wd_k = 1.0
+        if raw_wdk is not None:
+            if hasattr(raw_wdk, "y"):
+                wd_k = _to_float(raw_wdk.y, 1.0)
+            elif isinstance(raw_wdk, (list, tuple)) and len(raw_wdk) >= 2:
+                wd_k = _to_float(raw_wdk[1], 1.0)
+            elif isinstance(raw_wdk, (list, tuple)) and len(raw_wdk) == 1:
+                wd_k = _to_float(raw_wdk[0], 1.0)
+            else:
+                s_wdk = str(raw_wdk).strip()
+                m_nums = re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", s_wdk)
+                if len(m_nums) >= 2:
+                    wd_k = _to_float(m_nums[1], 1.0)
+                elif len(m_nums) == 1:
+                    wd_k = _to_float(m_nums[0], 1.0)
+        if wd_k <= 0.001:
+            wd_k = 1.0
+
         entry = [
             round(eff_cx, 5),
             round(cal, 5),
@@ -140,11 +272,25 @@ def crawl() -> dict:
             round(max(max_spd, end_spd, start_spd), 3),
             round(force, 2),
             round(time_fire, 4),
+            round(force1, 2),
+            round(time_fire1, 4),
+            round(mass_end1, 4),
+            round(fire_delay, 4),
+            int(guid_mode),
+            round(max_dist, 1),
+            round(length, 4),
+            round(dist_stab, 4),
+            round(wd_k, 4),
         ]
-        # Prefer entry with explicit CxK > 0 and motor thrust data
+        # Prefer entries with explicit CxK > 0, motor thrust data, or guidance classification
         prev = rocket_db.get(name)
-        if prev is None or (prev[0] <= 0.005 and eff_cx > 0.005) or (prev[6] <= 10.0 and force > 10.0):
+        if prev is None:
             rocket_db[name] = entry
+        else:
+            prev_score = (1 if prev[0] > 0.005 else 0) + (2 if (prev[6] > 10.0 or prev[8] > 10.0) else 0) + (2 if prev[12] > 0 else 0) + (1 if prev[13] > 10.0 else 0) + (1 if prev[8] > 10.0 else 0)
+            new_score = (1 if eff_cx > 0.005 else 0) + (2 if (force > 10.0 or force1 > 10.0) else 0) + (2 if guid_mode > 0 else 0) + (1 if max_dist > 10.0 else 0) + (1 if force1 > 10.0 else 0)
+            if new_score > prev_score:
+                rocket_db[name] = entry
 
     def walk(sec, fallback_name: str = ""):
         for ks, v in _iter_entries(sec):
@@ -238,6 +384,11 @@ def format_squirrel_block(data: dict) -> str:
         f"types={data['meta']['type_cx_count']}, shells={data['meta']['shell_db_count']}, "
         f"rockets={data['meta']['rocket_db_count']})"
     )
+    lines.append(
+        "// CRAWLED_ROCKET_DB 17 fields: [cxK, cal, mass, massEnd, startSpeed, maxSpeed, "
+        "force, timeFire, force1, timeFire1, massEnd1, fireDelay, guidMode, maxDist, "
+        "length, distStab, wdK]"
+    )
 
     lines.append("let CRAWLED_TYPE_CX = {")
     t_items = [f"{_sq_key(k)}={_fmt_num(v, 4)}" for k, v in data["type_cx"].items()]
@@ -290,7 +441,22 @@ def main() -> int:
     print("META:", json.dumps(data["meta"], ensure_ascii=False))
     for k in ("100mm_3of_32", "100mm_3of70", "100mm_m1000a1", "152mm_of_540", "152mm_3of25"):
         print(f"  shell[{k}] = {data['shell_db'].get(k)}")
-    for k in ("130mm_type75", "100mm_9m_117m1"):
+    for k in (
+        "380mm_sprgr4581",
+        "130mm_type75",
+        "132mm_m_13",
+        "no_1_demolition_bomb",
+        "81mm_pl03",
+        "170mm_zur_95ya6",
+        "152mm_zur_9m311_1m",
+        "165mm_vt_1",
+        "239mm_9m331",
+        "239mm_hq17",
+        "209mm_9m33m3",
+        "152mm_mim146",
+        "130mm_starstreak_hvm",
+        "105mm_bolide",
+    ):
         print(f"  rocket[{k}] = {data['rocket_db'].get(k)}")
 
     if args.write_json:

@@ -1,0 +1,18 @@
+{
+  "mod_id": "autonomous_fcs_computer",
+  "version": "4.1.0",
+  "tag": "v4.1.0",
+  "repo": "joahpass/OpenWT-AEGIS-AFCS",
+  "asset_name": "OpenWT_AEGIS_AFCS_v4.1.0.zip",
+  "asset_size": 208371,
+  "sha256": "68ee3e0ca117c6fe1a6798d0052ac4c5b3844f50e0bb75097e52d2678c973ac6",
+  "checksum_asset": "SHA256SUMS.txt",
+  "mirrors": [
+    "https://gh-proxy.org/",
+    "https://gh-proxy.com/",
+    "https://ghproxy.net/",
+    "https://ghfast.top/",
+    "https://edgeone.gh-proxy.com/"
+  ],
+  "notes": "v4.1.0：突击虎/有动力火箭精确刚体弹道与马赫阻力曲线（17字段弹道库）；消除瞄准摇摆与突击炮稳态制动；统计与校准分离及防漏计；帧率与 2D/3D 渲染优化；M 地图精细威胁圈与 22px 精准点选；可折叠 Aegis v3.2 设置抽屉；升级国内镜像加速自动更新器（多镜像+jsDelivr CDN 并发测速、自动回退失效本地代理、双重 SHA-256 校验、事务回滚与并发锁保护）。"
+}

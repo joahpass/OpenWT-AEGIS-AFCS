@@ -16,7 +16,7 @@ $InstallerPy = Join-Path $PSScriptRoot 'install_openwt_afcs.py'
 $UpdaterPy = Join-Path $PSScriptRoot 'update_openwt_afcs.py'
 $RequireGui = ($Mode -ne 'uninstall')
 
-$PackVersion = '4.0.2'
+$PackVersion = '4.1.0'
 foreach ($vp in @((Join-Path $PackDir 'version.json'), (Join-Path $PackDir 'mods\autonomous_fcs_computer\mod.json'))) {
   if (Test-Path -LiteralPath $vp -PathType Leaf) {
     try {
@@ -159,7 +159,18 @@ if (-not (Test-Path -LiteralPath $InstallerPy -PathType Leaf)) {
   exit 1
 }
 
-$GameRoot = Find-OpenWtRoot -NeedGui $RequireGui
+if (-not [string]::IsNullOrWhiteSpace($PresetRoot)) {
+  $presetNorm = Normalize-RootPath $PresetRoot
+  $presetMiss = Get-OpenWtMissing -Dir $presetNorm -NeedGui $RequireGui
+  if ($presetMiss.Count -gt 0) {
+    Write-Host ("[错误] 指定的目录无效：{0}（缺少：{1}）" -f $presetNorm, ($presetMiss -join ', ')) -ForegroundColor Red
+    if (-not $NoPause) { Read-Host '按回车键退出' | Out-Null }
+    exit 1
+  }
+  $GameRoot = $presetNorm
+} else {
+  $GameRoot = Find-OpenWtRoot -NeedGui $RequireGui
+}
 $autoOpenedDialog = $false
 
 while ([string]::IsNullOrWhiteSpace($GameRoot)) {
@@ -245,14 +256,28 @@ if ($Mode -eq 'uninstall') {
   Write-Host '  [1] 一键安装 / 更新（默认，直接回车）'
   Write-Host '  [2] 干跑校验（仅检查与测试重打包，不改动游戏文件）'
   Write-Host '  [3] 卸载并恢复安装前原版文件'
-  Write-Host '  [4] 联网检查并自动更新到 GitHub 最新版'
+  Write-Host '  [4] 联网检查并自动更新（支持国内镜像加速）'
   Write-Host ''
   if ($AutoChoice -ne '') {
-    $choice = $AutoChoice
+    $choice = $AutoChoice.Trim()
+    if ($choice -notin @('1', '2', '3', '4')) {
+      Write-Host "[错误] 无效的操作选项：$choice（仅支持 1/2/3/4）" -ForegroundColor Red
+      if (-not $NoPause) { Read-Host '按回车键退出' | Out-Null }
+      exit 1
+    }
   } else {
-    $choice = Read-Host '请选择操作 [1/2/3/4] (默认 1)'
-    if ([string]::IsNullOrWhiteSpace($choice)) { $choice = '1' }
-    $choice = $choice.Trim()
+    $choice = ''
+    while ($choice -notin @('1', '2', '3', '4')) {
+      $rawChoice = Read-Host '请选择操作 [1/2/3/4] (默认 1)'
+      if ([string]::IsNullOrWhiteSpace($rawChoice)) {
+        $choice = '1'
+      } else {
+        $choice = $rawChoice.Trim()
+      }
+      if ($choice -notin @('1', '2', '3', '4')) {
+        Write-Host "[提示] 无效选项：$choice，请输入 1、2、3 或 4。" -ForegroundColor Yellow
+      }
+    }
   }
   if ($choice -eq '4') {
     & $Py -B -X utf8 $UpdaterPy --root $GameRoot
@@ -260,7 +285,7 @@ if ($Mode -eq 'uninstall') {
     $actionArg = switch ($choice) {
       '3' { '--uninstall' }
       '2' { '--dry-run' }
-      default { '--install' }
+      '1' { '--install' }
     }
     & $Py -B -X utf8 $InstallerPy --root $GameRoot $actionArg
   }

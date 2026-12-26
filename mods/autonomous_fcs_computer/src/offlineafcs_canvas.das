@@ -35,6 +35,7 @@ let RGB_MINT   = 0x0038E8A0u
 let RGB_WHITE  = 0x00F6F9FCu
 
 let COL_NONE     = E3DCOLOR(0x00000000)
+let COL_BACK     = E3DCOLOR(0xCC06090F)
 let COL_CORAL    = E3DCOLOR(0xE8E85260)
 let COL_AMBER    = E3DCOLOR(0xFFFFCA4B)
 let COL_YELLOW   = E3DCOLOR(0xFAFFD24A)
@@ -79,14 +80,18 @@ struct AfcsCanvasParams
   impAlongM : float = 0.0
   impCrossM : float = 0.0
   impHit : bool = false
-  fly0Valid : bool = false
-  fly0X : float = 0.0
-  fly0Z : float = 0.0
-  fly0Eta : float = 0.0
-  fly1Valid : bool = false
-  fly1X : float = 0.0
-  fly1Z : float = 0.0
-  fly1Eta : float = 0.0
+  flySeq : int = 0
+  flyCnt : int = 0
+  flyFrac : float[4]
+  flyRate : float[4]
+  flyOX : float[4]
+  flyOZ : float[4]
+  flyTX : float[4]
+  flyTZ : float[4]
+  flyEta : float[4]
+  flyTof : float[4]
+  flyElap : float[4]
+  flyHit : bool[4]
   mapValid : bool = false
   mapOx : float = 0.0
   mapOz : float = 0.0
@@ -103,6 +108,14 @@ struct AfcsCanvasParams
   fontSize : int = 12
   lastEmit : float = -10.0
   lastMapEmit : float = -10.0
+  flyPrevSeq : int = -1
+  flySeqAt : float = 0.0
+  flyLastT : float = -1.0
+  threatAlert : bool = true
+  threatCnt : int = 0
+  threatEid : int[8]
+  hoverEid : int = 0
+  aimState : int = 0
 
 [export]
 def setup_afcs_data(props : Properties&; var storage : AfcsCanvasParams&)
@@ -138,14 +151,19 @@ def setup_afcs_data(props : Properties&; var storage : AfcsCanvasParams&)
   storage.impAlongM = props |> getFloat("impAlongM", 0.0)
   storage.impCrossM = props |> getFloat("impCrossM", 0.0)
   storage.impHit = props |> getBool("impHit", false)
-  storage.fly0Valid = props |> getBool("fly0Valid", false)
-  storage.fly0X = props |> getFloat("fly0X", 0.0)
-  storage.fly0Z = props |> getFloat("fly0Z", 0.0)
-  storage.fly0Eta = props |> getFloat("fly0Eta", 0.0)
-  storage.fly1Valid = props |> getBool("fly1Valid", false)
-  storage.fly1X = props |> getFloat("fly1X", 0.0)
-  storage.fly1Z = props |> getFloat("fly1Z", 0.0)
-  storage.fly1Eta = props |> getFloat("fly1Eta", 0.0)
+  storage.flySeq = props |> getInt("flySeq", 0)
+  storage.flyCnt = clamp(props |> getInt("flyCnt", 0), 0, 4)
+  for i in range(4)
+    storage.flyFrac[i] = props |> getFloat("ff{i}", 0.0)
+    storage.flyRate[i] = props |> getFloat("fr{i}", 0.0)
+    storage.flyOX[i] = props |> getFloat("fox{i}", 0.0)
+    storage.flyOZ[i] = props |> getFloat("foz{i}", 0.0)
+    storage.flyTX[i] = props |> getFloat("ftx{i}", 0.0)
+    storage.flyTZ[i] = props |> getFloat("ftz{i}", 0.0)
+    storage.flyEta[i] = props |> getFloat("fe{i}", 0.0)
+    storage.flyTof[i] = props |> getFloat("ftf{i}", 0.0)
+    storage.flyElap[i] = props |> getFloat("fel{i}", 0.0)
+    storage.flyHit[i] = props |> getBool("fh{i}", false)
   storage.mapValid = props |> getBool("mapValid", false)
   storage.mapOx = props |> getFloat("mapOx", 0.0)
   storage.mapOz = props |> getFloat("mapOz", 0.0)
@@ -161,6 +179,20 @@ def setup_afcs_data(props : Properties&; var storage : AfcsCanvasParams&)
     storage.scanSt[i] = props |> getInt("ss{i}", 0)
   storage.fontId = props |> getFontId()
   storage.fontSize = props |> getInt("fontSize", 12)
+  storage.threatAlert = props |> getBool("threatAlert", true)
+  storage.threatCnt = clamp(props |> getInt("threatCnt", 0), 0, 8)
+  for i in range(storage.threatCnt)
+    storage.threatEid[i] = props |> getInt("te{i}", 0)
+  storage.hoverEid = props |> getInt("hoverEid", 0)
+  storage.aimState = props |> getInt("aimState", 0)
+
+def private afcs_is_threat(data : AfcsCanvasParams& const; eidInt : int) : bool
+  if !data.threatAlert
+    return false
+  for i in range(data.threatCnt)
+    if data.threatEid[i] == eidInt
+      return true
+  return false
 
 def private afcs_lookup_scan(data : AfcsCanvasParams& const; eidInt : int) : int
   if !data.liveScan
@@ -278,17 +310,154 @@ def private afcs_draw_side_ticks(var ctx : GuiContext&; var buf4 : array<float2>
   buf4[3] = float2(r - lip, b)
   ctx |> render_line_aa(buf4, false, lw, float2(0.0, 0.0), col)
 
-def private afcs_draw_hull(var ctx : GuiContext&; var buf4 : array<float2>&; cx : float; cy : float;
-                           hx : float; hy : float; halfL : float; halfW : float;
-                           lw : float; strokeCol : E3DCOLOR; fillCol : E3DCOLOR)
+def private afcs_draw_tank_icon(var ctx : GuiContext&; var poly6 : array<float2>&; var fan5 : array<float2>&; var buf3 : array<float2>&; var seg2 : array<float2>&;
+                                cx : float; cy : float;
+                                hx : float; hy : float;
+                                tx : float; ty : float;
+                                halfL : float; halfW : float; barrelL : float;
+                                lw : float; px1 : float;
+                                rgb : uint; strokeCol : E3DCOLOR;
+                                isLocked : bool; aimingAtUs : bool; now : float)
   let rx = -hy
   let ry = hx
-  buf4[0] = float2(cx + hx * halfL - rx * halfW, cy + hy * halfL - ry * halfW)
-  buf4[1] = float2(cx + hx * halfL + rx * halfW, cy + hy * halfL + ry * halfW)
-  buf4[2] = float2(cx - hx * halfL + rx * halfW, cy - hy * halfL + ry * halfW)
-  buf4[3] = float2(cx - hx * halfL - rx * halfW, cy - hy * halfL - ry * halfW)
-  ctx |> render_poly(buf4, fillCol)
-  ctx |> render_line_aa(buf4, true, lw, float2(0.0, 0.0), strokeCol)
+  // Pulsing coral threat sight-cone wedge when enemy is LOS-verified aiming near us
+  if aimingAtUs
+    let coneR = halfL * 3.1
+    let halfAng = 0.1745 // ~10 deg half-angle
+    let baseAng = atan2(ty, tx)
+    fan5[0] = float2(cx, cy)
+    for fi in range(4)
+      let a = baseAng - halfAng + (2.0 * halfAng) * (float(fi) / 3.0)
+      fan5[fi + 1] = float2(cx + cos(a) * coneR, cy + sin(a) * coneR)
+    let pul = 0.5 + 0.5 * sin(now * 8.0)
+    ctx |> render_poly(fan5, afcs_rgba(RGB_CORAL, 0.12 + 0.08 * pul))
+    let dangerR = halfL * 1.55 + px1 * 1.2 * pul
+    afcs_draw_seg_ring(ctx, float2(cx, cy), dangerR, now * 1.2, 0.90, lw * 1.05, afcs_rgba(RGB_CORAL, 0.45 + 0.25 * pul))
+    ctx |> render_line_dashed(float2(cx, cy), float2(cx + tx * coneR, cy + ty * coneR), px1 * 3.0, px1 * 2.0, lw, COL_CORAL)
+
+  // 1. Dark tactical contrast backing (chamfered hexagon)
+  let pad = px1 * 1.35
+  let bl = halfL + pad
+  let bw = halfW + pad
+  let bwF = halfW * 0.58 + pad * 0.85
+  let bwB = halfW * 0.88 + pad * 0.90
+  poly6[0] = float2(cx + hx * bl - rx * bwF, cy + hy * bl - ry * bwF)
+  poly6[1] = float2(cx + hx * bl + rx * bwF, cy + hy * bl + ry * bwF)
+  poly6[2] = float2(cx + hx * (halfL * 0.35) + rx * bw, cy + hy * (halfL * 0.35) + ry * bw)
+  poly6[3] = float2(cx - hx * bl + rx * bwB, cy - hy * bl + ry * bwB)
+  poly6[4] = float2(cx - hx * bl - rx * bwB, cy - hy * bl - ry * bwB)
+  poly6[5] = float2(cx + hx * (halfL * 0.35) - rx * bw, cy + hy * (halfL * 0.35) - ry * bw)
+  ctx |> render_poly(poly6, COL_BACK)
+
+  // 2. Convex chamfered armored hull
+  let wF = halfW * 0.58
+  let wB = halfW * 0.88
+  poly6[0] = float2(cx + hx * halfL - rx * wF, cy + hy * halfL - ry * wF)
+  poly6[1] = float2(cx + hx * halfL + rx * wF, cy + hy * halfL + ry * wF)
+  poly6[2] = float2(cx + hx * (halfL * 0.35) + rx * halfW, cy + hy * (halfL * 0.35) + ry * halfW)
+  poly6[3] = float2(cx - hx * halfL + rx * wB, cy - hy * halfL + ry * wB)
+  poly6[4] = float2(cx - hx * halfL - rx * wB, cy - hy * halfL - ry * wB)
+  poly6[5] = float2(cx + hx * (halfL * 0.35) - rx * halfW, cy + hy * (halfL * 0.35) - ry * halfW)
+  ctx |> render_poly(poly6, afcs_rgba(rgb, isLocked ? 0.42 : 0.34))
+  ctx |> render_line_aa(poly6, true, lw, float2(0.0, 0.0), strokeCol)
+
+  // 3. Front-glacis chevron (instant hull orientation cue)
+  let cF = halfL * 0.86
+  let cS = halfL * 0.44
+  let cW = halfW * 0.52
+  buf3[0] = float2(cx + hx * cS - rx * cW, cy + hy * cS - ry * cW)
+  buf3[1] = float2(cx + hx * cF, cy + hy * cF)
+  buf3[2] = float2(cx + hx * cS + rx * cW, cy + hy * cS + ry * cW)
+  ctx |> render_line_aa(buf3, false, max(px1, lw * 0.82), float2(0.0, 0.0), COL_WHITE)
+
+  // 4. Gun barrel with dark backing & muzzle tip
+  if !aimingAtUs
+    let tip = float2(cx + tx * barrelL, cy + ty * barrelL)
+    seg2[0] = float2(cx, cy)
+    seg2[1] = tip
+    ctx |> render_line_aa(seg2, false, lw + px1 * 1.4, float2(0.0, 0.0), COL_BACK)
+    ctx |> render_line_aa(seg2, false, lw * 0.95, float2(0.0, 0.0), isLocked ? COL_WHITE : strokeCol)
+    ctx |> render_ellipse_aa(tip, float2(px1 * 1.3, px1 * 1.3), 0.0, COL_NONE, isLocked ? COL_WHITE : strokeCol)
+
+  // 5. Centered turret dome
+  let tR = halfW * 0.62
+  ctx |> render_ellipse_aa(float2(cx, cy), float2(tR + px1 * 0.9, tR + px1 * 0.9), 0.0, COL_NONE, COL_BACK)
+  ctx |> render_ellipse_aa(float2(cx, cy), float2(tR, tR), max(px1 * 0.8, lw * 0.65), isLocked ? COL_WHITE : strokeCol, afcs_rgba(rgb, 0.85))
+
+def private afcs_draw_jet_icon(var ctx : GuiContext&; var tri3 : array<float2>&; var seg2 : array<float2>&;
+                               cx : float; cy : float;
+                               hx : float; hy : float;
+                               sz : float; lw : float; px1 : float;
+                               rgb : uint; strokeCol : E3DCOLOR)
+  let rx = -hy
+  let ry = hx
+  // Two convex triangles form a sharp swept-wing delta jet (zero concave triangulation issues!)
+  let nose = float2(cx + hx * sz * 1.30, cy + hy * sz * 1.30)
+  let tail = float2(cx - hx * sz * 0.35, cy - hy * sz * 0.35)
+  let wL = float2(cx - hx * sz * 0.92 - rx * sz * 1.05, cy - hy * sz * 0.92 - ry * sz * 1.05)
+  let wR = float2(cx - hx * sz * 0.92 + rx * sz * 1.05, cy - hy * sz * 0.92 + ry * sz * 1.05)
+  let fillC = afcs_rgba(rgb, 0.72)
+  tri3[0] = nose; tri3[1] = wL; tri3[2] = tail
+  ctx |> render_poly(tri3, fillC)
+  ctx |> render_line_aa(tri3, true, lw + px1 * 1.1, float2(0.0, 0.0), COL_BACK)
+  ctx |> render_line_aa(tri3, true, lw * 0.9, float2(0.0, 0.0), strokeCol)
+  tri3[0] = nose; tri3[1] = tail; tri3[2] = wR
+  ctx |> render_poly(tri3, fillC)
+  ctx |> render_line_aa(tri3, true, lw + px1 * 1.1, float2(0.0, 0.0), COL_BACK)
+  ctx |> render_line_aa(tri3, true, lw * 0.9, float2(0.0, 0.0), strokeCol)
+  // Tiny tail exhaust tick
+  seg2[0] = tail
+  seg2[1] = float2(cx - hx * sz * 1.25, cy - hy * sz * 1.25)
+  ctx |> render_line_aa(seg2, false, lw * 0.85, float2(0.0, 0.0), afcs_rgba(rgb, 0.55))
+
+def private afcs_draw_heli_icon(var ctx : GuiContext&; var poly4 : array<float2>&; var seg2 : array<float2>&;
+                                cx : float; cy : float;
+                                sz : float; lw : float; px1 : float;
+                                rgb : uint; strokeCol : E3DCOLOR; now : float)
+  // Dark-haloed compact diamond fuselage
+  let bSz = sz * 0.58 + px1
+  poly4[0] = float2(cx, cy - bSz)
+  poly4[1] = float2(cx + bSz, cy)
+  poly4[2] = float2(cx, cy + bSz)
+  poly4[3] = float2(cx - bSz, cy)
+  ctx |> render_poly(poly4, COL_BACK)
+  let fSz = sz * 0.55
+  poly4[0] = float2(cx, cy - fSz)
+  poly4[1] = float2(cx + fSz, cy)
+  poly4[2] = float2(cx, cy + fSz)
+  poly4[3] = float2(cx - fSz, cy)
+  ctx |> render_poly(poly4, afcs_rgba(rgb, 0.68))
+  ctx |> render_line_aa(poly4, true, lw * 0.85, float2(0.0, 0.0), strokeCol)
+  // Rotating X-rotor blades
+  let rot = now * 5.0
+  let rLen = sz * 1.18
+  for bi in range(2)
+    let a = rot + float(bi) * (AFCS_PI * 0.5)
+    let ca = cos(a) * rLen
+    let sa = sin(a) * rLen
+    seg2[0] = float2(cx - ca, cy - sa)
+    seg2[1] = float2(cx + ca, cy + sa)
+    ctx |> render_line_aa(seg2, false, lw + px1, float2(0.0, 0.0), COL_BACK)
+    ctx |> render_line_aa(seg2, false, max(px1 * 0.9, lw * 0.8), float2(0.0, 0.0), afcs_rgba(RGB_WHITE, 0.90))
+  ctx |> render_ellipse_aa(float2(cx, cy), float2(px1 * 1.4, px1 * 1.4), 0.0, COL_NONE, COL_WHITE)
+
+def private afcs_draw_vel_leader(var ctx : GuiContext&; var seg2 : array<float2>&; var tri3 : array<float2>&;
+                                 cx : float; cy : float;
+                                 vxDir : float; vyDir : float; lenPx : float;
+                                 lw : float; px1 : float; col : E3DCOLOR)
+  let ex = cx + vxDir * lenPx
+  let ey = cy + vyDir * lenPx
+  seg2[0] = float2(cx, cy)
+  seg2[1] = float2(ex, ey)
+  ctx |> render_line_aa(seg2, false, max(px1 * 0.9, lw * 0.78), float2(0.0, 0.0), col)
+  let rx = -vyDir
+  let ry = vxDir
+  let ah = px1 * 2.8
+  let aw = px1 * 2.1
+  tri3[0] = float2(ex + vxDir * ah * 0.4, ey + vyDir * ah * 0.4)
+  tri3[1] = float2(ex - vxDir * ah + rx * aw, ey - vyDir * ah + ry * aw)
+  tri3[2] = float2(ex - vxDir * ah - rx * aw, ey - vyDir * ah - ry * aw)
+  ctx |> render_poly(tri3, col)
 
 def private afcs_draw_pill(var ctx : GuiContext&; fctx : StdGuiFontContext;
                            cx : float; topY : float; txt : string; col : E3DCOLOR; drawBg : bool)
@@ -317,6 +486,8 @@ def private afcs_draw_pill(var ctx : GuiContext&; fctx : StdGuiFontContext;
 // =========================================================================
 [export, unused_argument(rstate)]
 def draw_afcs_world(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate : RenderState& const; var data : AfcsCanvasParams&)
+  if !data.enabled
+    return
   let hero = get_controlled_hero()
   if hero == null || hero.isDelayed || !hero.isAlive
     return
@@ -379,6 +550,7 @@ def draw_afcs_world(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate
   var tick3 : array<float2>
   var tick4 : array<float2>
   var poly4 : array<float2>
+  var seg2 : array<float2>
   if doDraw
     get_font_context(fctx, fontId, 0, 0, fontSz)
     ctx |> set_font(fontId, 0, 0)
@@ -386,6 +558,7 @@ def draw_afcs_world(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate
     tick3 |> resize(3)
     tick4 |> resize(4)
     poly4 |> resize(4)
+    seg2 |> resize(2)
 
   let myArmy = int(hero.army)
   let heroEid = hero.eid
@@ -454,26 +627,50 @@ def draw_afcs_world(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate
           let clearArc = data.arcStatus == 2 || data.arcStatus == 3
           let lockedRgb = blocked ? RGB_CORAL : (clearArc ? RGB_MINT : RGB_YELLOW)
           let rArc = px14b + px1 * breathe
-          afcs_draw_brackets(ctx, tick3, sp.x, sp.y, rArc, px6, px18, afcs_rgba(lockedRgb, 0.96))
-          ctx |> render_ellipse_aa(sp, float2(px1 * 1.6, px1 * 1.6), px1, afcs_rgba(lockedRgb, 1.0), afcs_rgba(lockedRgb, 1.0))
+          afcs_draw_brackets(ctx, tick3, sp.x, sp.y, rArc, px6, px18 + px16, COL_BACK)
+          afcs_draw_brackets(ctx, tick3, sp.x, sp.y, rArc, px6, px18, afcs_rgba(lockedRgb, 0.98))
+          ctx |> render_ellipse_aa(sp, float2(px1 * 2.2, px1 * 2.2), 0.0, COL_NONE, COL_BACK)
+          ctx |> render_ellipse_aa(sp, float2(px1 * 1.4, px1 * 1.4), 0.0, COL_NONE, afcs_rgba(lockedRgb, 1.0))
           afcs_draw_pill(ctx, fctx, sp.x, sp.y + rArc + px45, "{u.fullName} · {distI}m", afcs_rgba(lockedRgb, 0.98), true)
           var topTag = "LOCKED"
-          if blocked
+          if data.aimState == 5
             topTag = "弹道受阻 · 开图看热区"
-          elif data.aimActive && data.gunErrDeg <= 0.85
-            topTag = "对准 {int(floor(data.tableDist + 0.5))}m OK"
-          elif data.aimActive
-            topTag = "自动瞄准中..."
+          elif data.aimState == 6
+            topTag = "已就绪 {int(floor(data.tableDist + 0.5))}m"
+          elif data.aimState == 4
+            topTag = "装填中..."
+          elif data.aimState == 2
+            topTag = "车体转向中..."
+          elif data.aimState == 3
+            topTag = "稳枪中..."
+          elif data.aimState == 1
+            topTag = "自动跟踪中..."
           afcs_draw_pill(ctx, fctx, sp.x, sp.y - px28, topTag, afcs_rgba(lockedRgb, 0.96), true)
         elif isAir
-          afcs_draw_diamond(ctx, poly4, sp.x, sp.y, px45, px11, afcs_rgba(RGB_VIOLET, 0.78))
-          afcs_draw_pill(ctx, fctx, sp.x, sp.y + px6, "{distI}m", afcs_rgba(RGB_VIOLET, 0.85), false)
+          if u.isHelicopter
+            afcs_draw_heli_icon(ctx, poly4, seg2, sp.x, sp.y, px55, px11, px1, RGB_VIOLET, afcs_rgba(RGB_VIOLET, 0.92), now)
+          else
+            afcs_draw_diamond(ctx, poly4, sp.x, sp.y, px45, px11 + px16, COL_BACK)
+            afcs_draw_diamond(ctx, poly4, sp.x, sp.y, px45, px11, afcs_rgba(RGB_VIOLET, 0.92))
+            tick3[0] = float2(sp.x - px45, sp.y + px1)
+            tick3[1] = float2(sp.x, sp.y - px45)
+            tick3[2] = float2(sp.x + px45, sp.y + px1)
+            ctx |> render_line_aa(tick3, false, px11, float2(0.0, 0.0), COL_WHITE)
+          let isHovered = data.hoverEid != 0 && eidInt == data.hoverEid
+          if dist <= 2600.0 || isHovered
+            afcs_draw_pill(ctx, fctx, sp.x, sp.y + px6, "{distI}m", afcs_rgba(RGB_VIOLET, 0.92), false)
         else
           let st = afcs_lookup_scan(data, eidInt)
           let eRgb = st == 2 ? RGB_MINT : (st == 1 ? RGB_CORAL : RGB_YELLOW)
-          let pAlpha = clamp(1.0 - dist / 4500.0, 0.48, 0.84)
-          afcs_draw_side_ticks(ctx, tick4, sp.x, sp.y, px55, px45, px22, px11, afcs_rgba(eRgb, pAlpha))
-          afcs_draw_pill(ctx, fctx, sp.x, sp.y + px6, "{distI}m", afcs_rgba(eRgb, pAlpha + 0.12), false)
+          let pAlpha = clamp(1.0 - dist / 4500.0, 0.56, 0.90)
+          afcs_draw_side_ticks(ctx, tick4, sp.x, sp.y, px6, px45, px22, px11 + px16, COL_BACK)
+          afcs_draw_side_ticks(ctx, tick4, sp.x, sp.y, px6, px45, px22, px11, afcs_rgba(eRgb, pAlpha))
+          ctx |> render_ellipse_aa(sp, float2(px1 * 1.9, px1 * 1.9), 0.0, COL_NONE, COL_BACK)
+          ctx |> render_ellipse_aa(sp, float2(px1 * 1.15, px1 * 1.15), 0.0, COL_NONE, afcs_rgba(eRgb, min(1.0, pAlpha + 0.1)))
+          let isThreat = afcs_is_threat(data, eidInt)
+          let isHovered = data.hoverEid != 0 && eidInt == data.hoverEid
+          if dist <= 2600.0 || isThreat || isHovered
+            afcs_draw_pill(ctx, fctx, sp.x, sp.y + px6, "{distI}m", afcs_rgba(eRgb, min(1.0, pAlpha + 0.12)), false)
 
   if doDraw && isSightCam && hasCand
     afcs_draw_brackets(ctx, tick3, candSp.x, candSp.y, px11b, px45, px11, afcs_rgba(RGB_WHITE, 0.78))
@@ -545,6 +742,7 @@ def draw_afcs_mmap(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate 
   let px7  = ctx |> hdpx(7.0)
   let px8  = ctx |> hdpx(8.0)
   let px10 = ctx |> hdpx(10.0)
+  let px11 = ctx |> hdpx(11.0)
   let px12b = ctx |> hdpx(12.0)
   let px18 = ctx |> hdpx(18.0)
 
@@ -557,8 +755,14 @@ def draw_afcs_mmap(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate 
 
   var seg2 : array<float2>
   seg2 |> resize(2)
+  var tri3 : array<float2>
+  tri3 |> resize(3)
   var poly4 : array<float2>
   poly4 |> resize(4)
+  var fan5 : array<float2>
+  fan5 |> resize(5)
+  var poly6 : array<float2>
+  poly6 |> resize(6)
 
   let now = float(get_total_time())
   let heroPos = hero.pos
@@ -601,6 +805,13 @@ def draw_afcs_mmap(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate 
   var hasLockedPt = false
   let myArmy = int(hero.army)
   let heroEid = hero.eid
+  var snapEids : array<int>
+  var snapX : array<float>
+  var snapZ : array<float>
+  var snapU : array<float>
+  var snapV : array<float>
+  var snapN : array<string>
+  var snapA : array<bool>
 
   get_all_units() <| $(units : array<Unit?> const#)
     for u in units
@@ -623,11 +834,24 @@ def draw_afcs_mmap(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate 
         continue
 
       let eidInt = int(uint(u.eid))
+      if shouldEmitEnemies && data.mapSpot && length(snapEids) < 128
+        snapEids |> push(eidInt)
+        snapX |> push(up.x)
+        snapZ |> push(up.z)
+        snapU |> push(uNorm)
+        snapV |> push(vNorm)
+        snapN |> push("{u.fullName}")
+        snapA |> push(isAir)
+
       let sx = mapX + uNorm * mapW
       let sy = mapY + vNorm * mapH
       let isLocked = data.lockedEid != 0 && eidInt == data.lockedEid
       if !data.mapSpot && !isLocked
         continue
+
+      let isHovered = data.hoverEid != 0 && eidInt == data.hoverEid && !isLocked
+      let distM = length(up - heroPos)
+      let dI = int(floor(distM + 0.5))
 
       let uFwd = u.unitTm[0]
       let fDx = ((uFwd.x * vz - uFwd.z * vx) / det) * mapW
@@ -636,10 +860,10 @@ def draw_afcs_mmap(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate 
       let dirX = fLen > 1.0e-5 ? (fDx / fLen) : 0.0
       let dirY = fLen > 1.0e-5 ? (fDy / fLen) : -1.0
 
-      // Enemy turret-facing barrel vector + aiming-at-us threat alert!
+      // Enemy turret-facing barrel vector (LOS-verified threat status comes from threatEid)
       var turDirX = dirX
       var turDirY = dirY
-      var aimingAtUs = false
+      let aimingAtUs = isGround && afcs_is_threat(data, eidInt)
       if isGround && u.weap != null && length(u.weap.turret) > 0
         let yawRad = -u.weap.turret[0].currentState.yaw * AFCS_DEG2RAD
         let uRight = normalize(cross(uFwd, u.unitTm[1]))
@@ -650,12 +874,10 @@ def draw_afcs_mmap(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate 
         if tLen > 1.0e-5
           turDirX = tDx / tLen
           turDirY = tDy / tLen
-        let toUs = heroPos - up
-        let toUsDist = length(toUs)
-        if toUsDist > 15.0 && toUsDist < 1600.0
-          let dotUs = dot(normalize(float3(toUs.x, 0.0, toUs.z)), normalize(float3(tWorld.x, 0.0, tWorld.z)))
-          if dotUs > 0.96
-            aimingAtUs = true
+
+      if isHovered
+        ctx |> render_ellipse_aa(float2(sx, sy), float2(px11, px11), px14 + px12, COL_BACK, COL_NONE)
+        ctx |> render_ellipse_aa(float2(sx, sy), float2(px11, px11), px14, COL_CYAN, COL_NONE)
 
       if isLocked
         hasLockedPt = true
@@ -664,70 +886,68 @@ def draw_afcs_mmap(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate 
         let clearArc = data.arcStatus == 2 || data.arcStatus == 3
         let lRgb = blocked ? RGB_CORAL : (clearArc ? RGB_MINT : RGB_YELLOW)
         let lCol = blocked ? COL_CORAL : (clearArc ? COL_MINT : COL_YELLOW)
-        afcs_draw_seg_ring(ctx, lockedPt, px12b + px1 * sin(now * 3.5), now * 0.5, 0.82, px16, afcs_rgba(lRgb, 0.96))
+        let ringR = px12b + px1 * sin(now * 3.5)
+        afcs_draw_seg_ring(ctx, lockedPt, ringR, now * 0.5, 0.82, px16 + px14, COL_BACK)
+        afcs_draw_seg_ring(ctx, lockedPt, ringR, now * 0.5, 0.82, px16, afcs_rgba(lRgb, 0.98))
+        afcs_draw_brackets(ctx, tri3, sx, sy, ringR + px3, px4, px14, afcs_rgba(lRgb, 0.72))
         if isAir
-          afcs_draw_diamond(ctx, poly4, sx, sy, px6, px16, lCol)
-        else
-          afcs_draw_hull(ctx, poly4, sx, sy, dirX, dirY, px6, px3, px16, lCol, afcs_rgba(lRgb, 0.35))
-          if aimingAtUs
-            ctx |> render_line_dashed(float2(sx, sy), float2(sx + turDirX * px18, sy + turDirY * px18), px3, px2, px16, COL_CORAL)
+          if u.isHelicopter
+            afcs_draw_heli_icon(ctx, poly4, seg2, sx, sy, px7, px16, px1, lRgb, lCol, now)
           else
-            seg2[0] = float2(sx, sy)
-            seg2[1] = float2(sx + turDirX * px12b, sy + turDirY * px12b)
-            ctx |> render_line_aa(seg2, false, px16, float2(0.0, 0.0), COL_WHITE)
-        let dI = int(floor(length(up - heroPos) + 0.5))
+            afcs_draw_jet_icon(ctx, tri3, seg2, sx, sy, dirX, dirY, px7, px16, px1, lRgb, lCol)
+        else
+          if afcs_c_finite3(u.vel)
+            let vSpd = sqrt(u.vel.x * u.vel.x + u.vel.z * u.vel.z)
+            if vSpd >= 2.5
+              let vDx = ((u.vel.x * vz - u.vel.z * vx) / det) * mapW
+              let vDy = ((hx * u.vel.z - hz * u.vel.x) / det) * mapH
+              let vLen = sqrt(vDx * vDx + vDy * vDy)
+              if vLen > 1.0e-5
+                afcs_draw_vel_leader(ctx, seg2, tri3, sx, sy, vDx / vLen, vDy / vLen, clamp(px5 + vSpd * 0.65 * px1, px10, px18), px14, px1, afcs_rgba(RGB_AMBER, 0.82))
+          afcs_draw_tank_icon(ctx, poly6, fan5, tri3, seg2, sx, sy, dirX, dirY, turDirX, turDirY, px7, px4, px12b + px2, px16, px1, lRgb, lCol, true, aimingAtUs, now)
         let spdI = int(floor(data.tgtSpdKmh + 0.5))
-        let warnTag = aimingAtUs ? " !" : ""
+        let warnTag = aimingAtUs ? " · 瞄准我" : ""
         let lbl = spdI >= 4 ? "{u.fullName} · {dI}m ({spdI}km/h){warnTag}" : "{u.fullName} · {dI}m{warnTag}"
-        afcs_draw_pill(ctx, fctx, sx, sy + px12b + px2, lbl, aimingAtUs ? COL_CORAL : afcs_rgba(lRgb, 0.98), true)
+        afcs_draw_pill(ctx, fctx, sx, sy + ringR + px4, lbl, aimingAtUs ? COL_CORAL : afcs_rgba(lRgb, 0.98), true)
       elif isAir
-        afcs_draw_diamond(ctx, poly4, sx, sy, px4, px12, afcs_rgba(RGB_VIOLET, 0.88))
+        if u.isHelicopter
+          afcs_draw_heli_icon(ctx, poly4, seg2, sx, sy, px6, px12, px1, RGB_VIOLET, afcs_rgba(RGB_VIOLET, 0.94), now)
+        else
+          afcs_draw_jet_icon(ctx, tri3, seg2, sx, sy, dirX, dirY, px6, px12, px1, RGB_VIOLET, afcs_rgba(RGB_VIOLET, 0.94))
+        if isHovered
+          afcs_draw_pill(ctx, fctx, sx, sy + px12b + px2, "{u.fullName} · {dI}m", COL_CYAN, true)
       else
         let st = afcs_lookup_scan(data, eidInt)
         let eRgb = st == 2 ? RGB_MINT : (st == 1 ? RGB_CORAL : RGB_YELLOW)
         let eCol = st == 2 ? COL_MINT : (st == 1 ? COL_CORAL : COL_YELLOW)
-        afcs_draw_hull(ctx, poly4, sx, sy, dirX, dirY, px5, px3, px14, eCol, afcs_rgba(eRgb, 0.36))
-        if aimingAtUs
-          ctx |> render_line_dashed(float2(sx, sy), float2(sx + turDirX * px18, sy + turDirY * px18), px3, px2, px14, COL_CORAL)
-        else
-          seg2[0] = float2(sx, sy)
-          seg2[1] = float2(sx + turDirX * px8, sy + turDirY * px8)
-          ctx |> render_line_aa(seg2, false, px12, float2(0.0, 0.0), eCol)
-        let dI = int(floor(length(up - heroPos) + 0.5))
-        let dLbl = aimingAtUs ? "{dI}m !" : "{dI}m"
-        afcs_draw_pill(ctx, fctx, sx, sy + px7, dLbl, aimingAtUs ? COL_AMBER : afcs_rgba(eRgb, 0.92), aimingAtUs)
+        if afcs_c_finite3(u.vel)
+          let vSpd = sqrt(u.vel.x * u.vel.x + u.vel.z * u.vel.z)
+          if vSpd >= 2.5
+            let vDx = ((u.vel.x * vz - u.vel.z * vx) / det) * mapW
+            let vDy = ((hx * u.vel.z - hz * u.vel.x) / det) * mapH
+            let vLen = sqrt(vDx * vDx + vDy * vDy)
+            if vLen > 1.0e-5
+              afcs_draw_vel_leader(ctx, seg2, tri3, sx, sy, vDx / vLen, vDy / vLen, clamp(px5 + vSpd * 0.55 * px1, px8, px18 * 0.9), px12, px1, afcs_rgba(eRgb, 0.65))
+        afcs_draw_tank_icon(ctx, poly6, fan5, tri3, seg2, sx, sy, dirX, dirY, turDirX, turDirY, px6, px3 + px1 * 0.4, px10, px14, px1, eRgb, eCol, false, aimingAtUs, now)
+        if isHovered
+          let warnTag = aimingAtUs ? " · 瞄准我" : ""
+          afcs_draw_pill(ctx, fctx, sx, sy + px12b + px2, "{u.fullName} · {dI}m{warnTag}", aimingAtUs ? COL_CORAL : COL_CYAN, true)
+        elif distM <= 2600.0 || aimingAtUs
+          let dLbl = aimingAtUs ? "{dI}m · 瞄准我" : "{dI}m"
+          afcs_draw_pill(ctx, fctx, sx, sy + px8, dLbl, aimingAtUs ? COL_AMBER : afcs_rgba(eRgb, 0.94), aimingAtUs)
 
   if shouldEmitEnemies
     data.lastMapEmit = now
     using() <| $(var mb : DataBlock)
-      var snapCount = 0
-      if data.mapSpot
-        get_all_units() <| $(units : array<Unit?> const#)
-          for u in units
-            if snapCount >= 128
-              break
-            if u == null || u.eid == heroEid || !u.isAlive || u.isDelayed
-              continue
-            let uArmy = int(u.army)
-            if uArmy == myArmy || (uArmy != 1 && uArmy != 2)
-              continue
-            let isGround = u.isTank || (as_gm(u) != null && u.weap != null)
-            let isAir = !isGround && (u.isHelicopter || u.isFlightModelWrap)
-            if !isGround && !(data.showAir && isAir)
-              continue
-            let up = u.pos
-            if !afcs_c_finite3(up)
-              continue
-            var uNorm = 0.0
-            var vNorm = 0.0
-            if !afcs_world_to_uv(up.x, up.z, ox, oz, hx, hz, vx, vz, det, uNorm, vNorm)
-              continue
-            add(mb, "e{snapCount}", int(uint(u.eid)))
-            add(mb, "x{snapCount}", up.x)
-            add(mb, "z{snapCount}", up.z)
-            add(mb, "n{snapCount}", "{u.fullName}")
-            add(mb, "a{snapCount}", isAir)
-            snapCount++
+      let snapCount = length(snapEids)
+      for k in range(snapCount)
+        add(mb, "e{k}", snapEids[k])
+        add(mb, "x{k}", snapX[k])
+        add(mb, "z{k}", snapZ[k])
+        add(mb, "u{k}", snapU[k])
+        add(mb, "v{k}", snapV[k])
+        add(mb, "n{k}", snapN[k])
+        add(mb, "a{k}", snapA[k])
       add(mb, "enemyCnt", snapCount)
       hud_notify_script("wtoffline_afcs_map_enemies", mb)
 
@@ -747,23 +967,76 @@ def draw_afcs_mmap(var ctx : GuiContext&; rdata : ElemRenderData& const; rstate 
 
   if hasIntercept && heroOnMap
     let blocked = data.arcStatus == 4 || data.arcStatus == 5 || data.arcStatus == 1 || data.arcStatus == 6
-    let lineCol = blocked ? afcs_rgba(RGB_CORAL, 0.72) : afcs_rgba(RGB_MINT, 0.84)
+    let unknownArc = data.arcStatus == 0
+    let lineCol = blocked ? afcs_rgba(RGB_CORAL, 0.72) : (unknownArc ? afcs_rgba(RGB_WHITE, 0.42) : afcs_rgba(RGB_MINT, 0.84))
     ctx |> render_line_dashed(heroPt, interceptPt, px5, px4, px14, lineCol)
 
-  // Draw LIVE Flying Shells gliding along the M-map with real-time ETA countdowns!
-  if data.fly0Valid
-    var fu = 0.0
-    var fv = 0.0
-    if afcs_world_to_uv(data.fly0X, data.fly0Z, ox, oz, hx, hz, vx, vz, det, fu, fv)
-      let fPt = float2(mapX + fu * mapW, mapY + fv * mapH)
-      ctx |> render_ellipse_aa(fPt, float2(px4, px4), px14, COL_WHITE, COL_AMBER)
-      let eta10 = int(floor(data.fly0Eta * 10.0 + 0.5))
-      afcs_draw_pill(ctx, fctx, fPt.x, fPt.y - px18, "{eta10 / 10}.{eta10 % 10}s", COL_AMBER, true)
-  if data.fly1Valid
-    var fu = 0.0
-    var fv = 0.0
-    if afcs_world_to_uv(data.fly1X, data.fly1Z, ox, oz, hx, hz, vx, vz, det, fu, fv)
-      let fPt = float2(mapX + fu * mapW, mapY + fv * mapH)
-      ctx |> render_ellipse_aa(fPt, float2(px3, px3), px12, COL_WHITE, COL_CYAN)
-      let eta10 = int(floor(data.fly1Eta * 10.0 + 0.5))
-      afcs_draw_pill(ctx, fctx, fPt.x, fPt.y + px6, "{eta10 / 10}.{eta10 % 10}s", COL_CYAN, true)
+  // Draw LIVE Flying Shells at 144Hz with velocity-lookahead extrapolation, comet trail & impact ripple!
+  if data.flyLastT > 0.0 && now < data.flyLastT - 0.5
+    data.flySeqAt = now
+    data.flyLastT = now
+  if data.flySeq != data.flyPrevSeq
+    data.flyPrevSeq = data.flySeq
+    data.flySeqAt = now
+  data.flyLastT = now
+  let dtFly = clamp(now - data.flySeqAt, 0.0, 0.45)
+
+  for fi in range(data.flyCnt)
+    let totT = max(0.05, data.flyTof[fi])
+    let elapNow = data.flyElap[fi] + dtFly
+    let etaNow = totT - elapNow
+    let isHit = data.flyHit[fi]
+    var sRgb = RGB_AMBER
+    if isHit
+      sRgb = RGB_MINT
+    elif fi == 1
+      sRgb = RGB_CYAN
+    elif fi == 2
+      sRgb = RGB_WHITE
+    elif fi == 3
+      sRgb = RGB_VIOLET
+    let sCol = afcs_rgba(sRgb, 0.98)
+
+    var tu = 0.0
+    var tv = 0.0
+    let hasTgt = afcs_world_to_uv(data.flyTX[fi], data.flyTZ[fi], ox, oz, hx, hz, vx, vz, det, tu, tv)
+    let tgtPt = float2(mapX + tu * mapW, mapY + tv * mapH)
+
+    if etaNow > -0.04
+      let pNow = elapNow >= totT ? 1.0 : clamp(data.flyFrac[fi] + data.flyRate[fi] * dtFly, 0.0, 1.0)
+      let curWx = data.flyOX[fi] + (data.flyTX[fi] - data.flyOX[fi]) * pNow
+      let curWz = data.flyOZ[fi] + (data.flyTZ[fi] - data.flyOZ[fi]) * pNow
+      var cu = 0.0
+      var cv = 0.0
+      if afcs_world_to_uv(curWx, curWz, ox, oz, hx, hz, vx, vz, det, cu, cv)
+        let curPt = float2(mapX + cu * mapW, mapY + cv * mapH)
+        var ou = 0.0
+        var ov = 0.0
+        if afcs_world_to_uv(data.flyOX[fi], data.flyOZ[fi], ox, oz, hx, hz, vx, vz, det, ou, ov)
+          let origPt = float2(mapX + ou * mapW, mapY + ov * mapH)
+          let backVec = origPt - curPt
+          let backLen = length(backVec)
+          if backLen > px2
+            let bDir = backVec / backLen
+            let trailLen = min(backLen, px18 + px6)
+            var prevP = curPt
+            for tk in range(4)
+              let tf = float(tk + 1) * 0.25
+              let nextP = curPt + bDir * (trailLen * tf)
+              seg2[0] = prevP
+              seg2[1] = nextP
+              ctx |> render_line_aa(seg2, false, px1 * (2.6 - 0.5 * float(tk)), float2(0.0, 0.0), afcs_rgba(sRgb, 0.85 - 0.19 * float(tk)))
+              prevP = nextP
+        ctx |> render_ellipse_aa(curPt, float2(px6, px6), 0.0, COL_NONE, afcs_rgba(sRgb, 0.24))
+        ctx |> render_ellipse_aa(curPt, float2(px4, px4), px1, COL_BACK, sCol)
+        ctx |> render_ellipse_aa(curPt, float2(px2, px2), 0.0, COL_NONE, COL_WHITE)
+        let etaDisp = max(0.0, etaNow)
+        let eta10 = int(floor(etaDisp * 10.0 + 0.5))
+        let lbl = isHit ? "命中" : "{eta10 / 10}.{eta10 % 10}s"
+        let lblY = (fi % 2 == 0) ? (curPt.y - px18) : (curPt.y + px6)
+        afcs_draw_pill(ctx, fctx, curPt.x, lblY, lbl, sCol, true)
+    elif etaNow > -0.58 && hasTgt
+      let prog = clamp((-etaNow - 0.04) / 0.54, 0.0, 1.0)
+      let eOut = 1.0 - (1.0 - prog) * (1.0 - prog)
+      let rad = px4 + px12b * eOut
+      ctx |> render_ellipse_aa(tgtPt, float2(rad, rad), px16, afcs_rgba(sRgb, 0.90 * (1.0 - prog)), COL_NONE)

@@ -55,6 +55,7 @@ struct private NavState
   isSteppedLeg : bool = false
   finalGoal : float3 = float3(0.0, 0.0, 0.0)
   stallAnchor : float3 = float3(0.0, 0.0, 0.0)
+  progressAnchor : float3 = float3(0.0, 0.0, 0.0)
   stallTimer : float = 0.0
   unstuckStartAt : float = -10.0
   unstuckUntil : float = -10.0
@@ -66,22 +67,39 @@ struct private NavState
   hasPrevYaw : bool = false
   hullTurnTimer : float = 0.0
   hullTurnPrevYaw : float = 0.0
+  hullTurnOmega : float = 0.0
+  hullStopBrakeUntil : float = -10.0
   hasHullTurnPrevYaw : bool = false
   wroteLastTick : bool = false
   lastThr : float = 0.0
   lastStr : float = 0.0
+  lastBrk : float = 0.0
   navStartAt : float = -10.0
   lastLogAt : float = -10.0
   lastSimTime : float = -1.0
 
 struct private ZoneScanState
   active : bool = false
-  ackSeq : int = -1
+  ackSeq : int = 0
   targetEid : int = 0
   scanSpeed : float = 250.0
+  scanStartSpeed : float = 250.0
   scanCx : float = 0.34
   scanCal : float = 0.125
   scanMass : float = 25.0
+  scanMassEnd : float = 25.0
+  scanMassEnd1 : float = 25.0
+  scanForce : float = 0.0
+  scanTimeFire : float = 0.0
+  scanForce1 : float = 0.0
+  scanTimeFire1 : float = 0.0
+  scanFireDelay : float = 0.0
+  scanIsRocket : bool = false
+  scanGuidMode : int = 0
+  scanMaxDist : float = 0.0
+  scanLength : float = 0.0
+  scanDistStab : float = -1.0
+  scanWdK : float = 1.0
   lastShellSig : float = 0.0
   originX : float = 0.0
   originY : float = 0.0
@@ -113,49 +131,237 @@ def private nav_wrap_rad(a : float) : float
     r += 6.2831853
   return r
 
+def private nav_rear_blocked(hPos : float3; hFwd : float3; hullYaw : float) : bool
+  let hFwdXZ = float3(hFwd.x, 0.0, hFwd.z)
+  let hFwdLen = length(hFwdXZ)
+  let rearDir = hFwdLen > 0.001 ? (-hFwdXZ / hFwdLen) : float3(-cos(hullYaw), 0.0, -sin(hullYaw))
+  var clearRear = 6.0
+  var nRear = float3()
+  let rearHit = traceray_normalized(hPos + float3(0.0, 1.3, 0.0), rearDir, clearRear, nRear, NAV_HARD_RAY)
+  return rearHit && clearRear < 3.5
+
 // =========================================================================
-// Fast RK2 Ballistic Clearance Evaluator for Firing-Zone Heatmap Cells
-// (Matches offline_afcs_core drag & guarantees terminal altitude hits target!)
+// Fast RK2 Ballistic & SACLOS Clearance Evaluator for Firing-Zone Heatmap
+// (Matches offline_afcs_core Mach-curve drag, 2-stage thrust & SACLOS loft!)
 // =========================================================================
-def private zone_rk2_end_y(th : float; v0 : float; dragK : float; targetR : float) : float
+def private zone_wt_rocket_cd_mach(v : float) : float
+  let m = max(0.0, v) / 340.3
+  if m < 0.61
+    return 0.308
+  if m < 1.0
+    return 0.308 + 0.505 * pow(m - 0.61, 2.31)
+  if m < 1.4
+    let dm = m - 1.0
+    return 0.551 + 0.4485 * pow(dm, 0.505) * exp(-5.68 * dm)
+  if m < 4.0
+    return m / (0.356 * m * m + 2.237 * m - 1.4)
+  return 0.3022
+
+def private zone_rocket_stage(t : float; var outMass : float&; var outThrust : float&)
+  let baseM = g_zone.scanMass > 0.05 ? g_zone.scanMass : 25.0
+  let endM1 = g_zone.scanMassEnd > 0.05 ? g_zone.scanMassEnd : baseM
+  let endM2 = g_zone.scanMassEnd1 > 0.05 ? g_zone.scanMassEnd1 : endM1
+  let fd = max(0.0, g_zone.scanFireDelay)
+  let hasS1 = (g_zone.scanForce > 10.0 && g_zone.scanTimeFire > 0.005)
+  let hasS2 = (g_zone.scanForce1 > 10.0 && g_zone.scanTimeFire1 > 0.005)
+  let t1End = fd + (hasS1 ? g_zone.scanTimeFire : 0.0)
+  let t2End = t1End + (hasS2 ? g_zone.scanTimeFire1 : 0.0)
+  if t < fd
+    outMass = max(1.0, baseM)
+    outThrust = 0.0
+  elif hasS1 && t < t1End
+    let frac = clamp((t - fd) / g_zone.scanTimeFire, 0.0, 1.0)
+    outMass = max(1.0, baseM + (endM1 - baseM) * frac)
+    outThrust = g_zone.scanForce
+  elif hasS2 && t < t2End
+    let frac = clamp((t - t1End) / g_zone.scanTimeFire1, 0.0, 1.0)
+    outMass = max(1.0, endM1 + (endM2 - endM1) * frac)
+    outThrust = g_zone.scanForce1
+  else
+    outMass = max(1.0, hasS2 ? endM2 : (endM2 < endM1 ? endM2 : endM1))
+    outThrust = 0.0
+
+def private zone_rocket_burn_end() : float
+  if !g_zone.scanIsRocket
+    return 0.0
+  let fd = max(0.0, g_zone.scanFireDelay)
+  let t1 = (g_zone.scanForce > 10.0 && g_zone.scanTimeFire > 0.005) ? g_zone.scanTimeFire : 0.0
+  let t2 = (g_zone.scanForce1 > 10.0 && g_zone.scanTimeFire1 > 0.005) ? g_zone.scanTimeFire1 : 0.0
+  return (t1 > 0.0 || t2 > 0.0) ? (fd + t1 + t2) : 0.0
+
+def private zone_rocket_forces(t : float; vx : float; vy : float; pitch : float; omega : float;
+                               rLen : float; dStab : float; wdK : float;
+                               area : float; wingArea : float; inertia : float;
+                               var outAx : float&; var outAy : float&;
+                               var outAlphaStab : float&; var outAlphaDamp : float&)
+  var m = g_zone.scanMass > 0.05 ? g_zone.scanMass : 25.0
+  var thrustF = 0.0
+  zone_rocket_stage(t, m, thrustF)
+  let bx = cos(pitch)
+  let by = sin(pitch)
+  let v = sqrt(vx * vx + vy * vy)
+  var ux = bx
+  var uy = by
+  if v > 0.001
+    let invV = 1.0 / v
+    ux = vx * invV
+    uy = vy * invV
+  let q = 0.5 * 1.225 * v * v
+  let sinAoa = clamp(ux * by - uy * bx, -1.0, 1.0)
+  let absSin = abs(sinAoa)
+  let cyRaw = absSin * 2.2
+  let cyMag = cyRaw > 1.0 ? max(0.0, 2.0 - cyRaw) : cyRaw
+  let cy = sinAoa >= 0.0 ? cyMag : -cyMag
+  let cxK = g_zone.scanCx > 0.005 ? g_zone.scanCx : 0.65
+  let cxTot = cxK * zone_wt_rocket_cd_mach(v) + (cxK * 0.3) * (sinAoa * sinAoa)
+  let fDrag = q * area * cxTot
+  let fLift = q * wingArea * cy
+  let fax = -fDrag * ux - fLift * uy
+  let fay = -fDrag * uy + fLift * ux
+  outAx = (thrustF * bx + fax) / m
+  outAy = (thrustF * by + fay) / m - NAV_GRAVITY
+  let fNormBody = fax * (-by) + fay * bx
+  outAlphaStab = (-dStab * fNormBody) / inertia
+  outAlphaDamp = (-0.05 * omega * q * area * rLen * wdK) / inertia
+
+def private zone_accel_2d(vx : float; vy : float) : float2
+  let v = sqrt(vx * vx + vy * vy)
+  let m = g_zone.scanMass > 0.05 ? g_zone.scanMass : 25.0
+  let effCx = g_zone.scanCx > 0.005 ? g_zone.scanCx : 0.34
+  let cal = g_zone.scanCal > 0.005 ? g_zone.scanCal : 0.125
+  let dragK = NAV_DRAG_CONST * effCx * cal * cal / m
+  let dragF = dragK * v
+  return float2(-dragF * vx, -dragF * vy - NAV_GRAVITY)
+
+def private zone_rk2_substep(dt : float;
+                             var x : float&; var y : float&;
+                             var vx : float&; var vy : float&;
+                             var pitch : float&; var omega : float&;
+                             var t : float&)
+  if !g_zone.scanIsRocket
+    let a1 = zone_accel_2d(vx, vy)
+    let mvx = vx + 0.5 * dt * a1.x
+    let mvy = vy + 0.5 * dt * a1.y
+    let a2 = zone_accel_2d(mvx, mvy)
+    x += dt * mvx
+    y += dt * mvy
+    vx += dt * a2.x
+    vy += dt * a2.y
+    t += dt
+    return
+  let cal = g_zone.scanCal > 0.005 ? g_zone.scanCal : 0.125
+  let mass0 = g_zone.scanMass > 0.05 ? g_zone.scanMass : 25.0
+  let rLen = g_zone.scanLength > 0.05 ? g_zone.scanLength : (4.0 * cal)
+  let dStab = g_zone.scanDistStab >= 0.0 ? g_zone.scanDistStab : (0.3 * rLen)
+  let wdK = g_zone.scanWdK > 0.001 ? g_zone.scanWdK : 1.0
+  let area = 0.78539816 * cal * cal
+  let wingArea = 0.3 * rLen * cal
+  let rCyl = 0.5 * cal
+  let inertia = max(0.005, mass0 * (3.0 * rCyl * rCyl + rLen * rLen) / 12.0)
+
+  var ax1 = 0.0
+  var ay1 = 0.0
+  var aStab1 = 0.0
+  var aDamp1 = 0.0
+  zone_rocket_forces(t, vx, vy, pitch, omega, rLen, dStab, wdK, area, wingArea, inertia, ax1, ay1, aStab1, aDamp1)
+  let halfDt = 0.5 * dt
+  let mvx = vx + halfDt * ax1
+  let mvy = vy + halfDt * ay1
+  let omNoDamp1 = omega + halfDt * aStab1
+  let dOmDamp1 = halfDt * aDamp1
+  let mOmega = abs(dOmDamp1) > abs(omNoDamp1) ? 0.0 : clamp(omNoDamp1 + dOmDamp1, -15.0, 15.0)
+  let mPitch = pitch + halfDt * mOmega
+
+  var ax2 = 0.0
+  var ay2 = 0.0
+  var aStab2 = 0.0
+  var aDamp2 = 0.0
+  zone_rocket_forces(t + halfDt, mvx, mvy, mPitch, mOmega, rLen, dStab, wdK, area, wingArea, inertia, ax2, ay2, aStab2, aDamp2)
+  x += dt * mvx
+  y += dt * mvy
+  vx += dt * ax2
+  vy += dt * ay2
+  let omNoDamp2 = omega + dt * aStab2
+  let dOmDamp2 = dt * aDamp2
+  omega = abs(dOmDamp2) > abs(omNoDamp2) ? 0.0 : clamp(omNoDamp2 + dOmDamp2, -15.0, 15.0)
+  pitch += dt * mOmega
+  t += dt
+
+def private zone_rk2_step(dt : float;
+                          var x : float&; var y : float&;
+                          var vx : float&; var vy : float&;
+                          var pitch : float&; var omega : float&;
+                          var t : float&)
+  if !g_zone.scanIsRocket
+    zone_rk2_substep(dt, x, y, vx, vy, pitch, omega, t)
+    return
+  let burnEnd = zone_rocket_burn_end()
+  let inBurn = (burnEnd > 0.0 && t < burnEnd + 0.015)
+  let maxH = inBurn ? 0.01 : 0.02
+  if dt <= maxH + 0.0001 && !inBurn
+    zone_rk2_substep(dt, x, y, vx, vy, pitch, omega, t)
+    return
+  let fd = max(0.0, g_zone.scanFireDelay)
+  let hasS1 = (g_zone.scanForce > 10.0 && g_zone.scanTimeFire > 0.005)
+  let hasS2 = (g_zone.scanForce1 > 10.0 && g_zone.scanTimeFire1 > 0.005)
+  let t1End = fd + (hasS1 ? g_zone.scanTimeFire : 0.0)
+  let t2End = t1End + (hasS2 ? g_zone.scanTimeFire1 : 0.0)
+  var rem = dt
+  for _sub in range(16)
+    if rem <= 0.00001
+      break
+    var h = min(rem, maxH)
+    if inBurn
+      if t < fd && t + h > fd
+        h = fd - t
+      elif hasS1 && t < t1End && t + h > t1End
+        h = t1End - t
+      elif hasS2 && t < t2End && t + h > t2End
+        h = t2End - t
+    if h <= 0.00001
+      h = min(rem, 0.005)
+    zone_rk2_substep(h, x, y, vx, vy, pitch, omega, t)
+    rem -= h
+
+def private zone_rk2_end_y(th : float; v0 : float; targetR : float) : float
+  let lCos = cos(th)
+  let lSin = sin(th)
   var x = 0.0
   var y = 0.0
-  var vx = v0 * cos(th)
-  var vy = v0 * sin(th)
+  var vx = v0 * lCos
+  var vy = v0 * lSin
+  var pitch = th
+  var omega = 0.0
+  var t = 0.0
   let dt = 0.05
   for _s in range(500)
     let px = x
     let py = y
-    let v1 = sqrt(vx * vx + vy * vy)
-    let ax1 = -dragK * v1 * vx
-    let ay1 = -dragK * v1 * vy - NAV_GRAVITY
-    let mvx = vx + 0.5 * dt * ax1
-    let mvy = vy + 0.5 * dt * ay1
-    let v2 = sqrt(mvx * mvx + mvy * mvy)
-    let ax2 = -dragK * v2 * mvx
-    let ay2 = -dragK * v2 * mvy - NAV_GRAVITY
-    x += dt * mvx
-    y += dt * mvy
-    vx += dt * ax2
-    vy += dt * ay2
+    zone_rk2_step(dt, x, y, vx, vy, pitch, omega, t)
     if x >= targetR
       let f = x > px ? clamp((targetR - px) / (x - px), 0.0, 1.0) : 1.0
       return py + (y - py) * f
-    if y < -2000.0 || vx < 2.0
+    if y < -2000.0 || (vx < 2.0 && t > 1.0)
       break
   return -99999.0
 
-def private zone_cell_has_firing_solution(muzzle : float3; target : float3;
-                                          v0 : float; cx : float; cal : float; mass : float) : int
+def private zone_cell_has_firing_solution(muzzle : float3; target : float3) : int
   let dx = target.x - muzzle.x
   let dy = target.y - muzzle.y
   let dz = target.z - muzzle.z
   let hr = sqrt(dx * dx + dz * dz)
-  if hr < 20.0 || hr > 4500.0 || v0 < 20.0
+  let ux = hr > 0.001 ? (dx / hr) : 1.0
+  let uz = hr > 0.001 ? (dz / hr) : 0.0
+
+  // Guided missiles (SACLOS / MCLOS) are unsupported; return unreachable cleanly
+  if g_zone.scanGuidMode >= 2
     return 0
-  let mEff = mass > 0.05 ? mass : 25.0
-  let cEff = cal > 0.005 ? cal : 0.125
-  let dragK = NAV_DRAG_CONST * (cx > 0.01 ? cx : 0.34) * cEff * cEff / mEff
+
+  let hasThrust = zone_rocket_burn_end() > 0.0
+  let v0 = hasThrust ? max(0.05, g_zone.scanStartSpeed) : (g_zone.scanIsRocket ? (g_zone.scanStartSpeed > 15.0 ? g_zone.scanStartSpeed : g_zone.scanSpeed) : g_zone.scanSpeed)
+  let maxRange = (g_zone.scanIsRocket && g_zone.scanMaxDist > 200.0) ? min(14500.0, g_zone.scanMaxDist) : 4500.0
+  if hr < 20.0 || hr > maxRange || (!hasThrust && v0 < 20.0)
+    return 0
 
   let los = atan2(dy, hr)
   if los >= 0.77 || los < -0.25
@@ -166,7 +372,7 @@ def private zone_cell_has_firing_solution(muzzle : float3; target : float3;
   var found = false
   for step in range(1, 10)
     let cand = los + (0.785 - los) * (float(step) / 9.0)
-    if zone_rk2_end_y(cand, v0, dragK, hr) >= dy
+    if zone_rk2_end_y(cand, v0, hr) >= dy
       hi = cand
       found = true
       break
@@ -175,7 +381,7 @@ def private zone_cell_has_firing_solution(muzzle : float3; target : float3;
     return 0
   for _it in range(7)
     let mid = 0.5 * (lo + hi)
-    if zone_rk2_end_y(mid, v0, dragK, hr) >= dy
+    if zone_rk2_end_y(mid, v0, hr) >= dy
       hi = mid
     else
       lo = mid
@@ -183,17 +389,20 @@ def private zone_cell_has_firing_solution(muzzle : float3; target : float3;
   if th > 0.78 || th < -0.22
     return 0
 
-  let ux = dx / hr
-  let uz = dz / hr
   let rStart = 4.5
   let rEnd = max(rStart + 2.0, hr - 4.0)
   let segs = 10
   let stepR = (rEnd - rStart) / float(segs)
 
+  let lCos = cos(th)
+  let lSin = sin(th)
   var x = 0.0
   var y = 0.0
-  var vx = v0 * cos(th)
-  var vy = v0 * sin(th)
+  var vx = v0 * lCos
+  var vy = v0 * lSin
+  var pitch = th
+  var omega = 0.0
+  var t = 0.0
   var started = false
   var prevP = muzzle
   var nextR = rStart
@@ -204,14 +413,7 @@ def private zone_cell_has_firing_solution(muzzle : float3; target : float3;
   for _s in range(600)
     let px = x
     let py = y
-    let v1 = sqrt(vx * vx + vy * vy)
-    let mvx = vx - 0.5 * dt * dragK * v1 * vx
-    let mvy = vy + 0.5 * dt * (-dragK * v1 * vy - NAV_GRAVITY)
-    let v2 = sqrt(mvx * mvx + mvy * mvy)
-    x += dt * mvx
-    y += dt * mvy
-    vx -= dt * dragK * v2 * mvx
-    vy += dt * (-dragK * v2 * mvy - NAV_GRAVITY)
+    zone_rk2_step(dt, x, y, vx, vy, pitch, omega, t)
     if !started && x >= rStart
       let f = x > px ? clamp((rStart - px) / (x - px), 0.0, 1.0) : 1.0
       prevP = float3(muzzle.x + ux * rStart, muzzle.y + py + (y - py) * f, muzzle.z + uz * rStart)
@@ -242,25 +444,28 @@ def private zone_cell_has_firing_solution(muzzle : float3; target : float3;
       nextR += stepR
     if done
       return minClear < 3.0 ? 1 : 2
-    if y < -2000.0 || vx < 2.0
+    if y < -2000.0 || (vx < 2.0 && t > 1.0)
       break
   return 0
 
 // =========================================================================
 // NavMesh Path Builder + Path Streamer to M-Map
 // =========================================================================
-def private nav_build_path(startPos : float3; rawGoal : float3; navSeq : int) : bool
+def private nav_build_path(startPos : float3; rawGoal : float3; navSeq : int; preserveWrote : bool = false) : bool
   g_nav.wpCount = 0
   g_nav.wpIdx = 0
   g_nav.stallTimer = 0.0
   g_nav.stallAnchor = startPos
+  g_nav.progressAnchor = startPos
   g_nav.unstuckCount = 0
   g_nav.unstuckStartAt = -10.0
   g_nav.unstuckUntil = -10.0
   g_nav.unstuckDir = 1.0
   g_nav.pivotTimer = 0.0
   g_nav.postUnstuckUntil = -10.0
-  g_nav.wroteLastTick = false
+  if !preserveWrote
+    g_nav.wroteLastTick = false
+    g_nav.lastBrk = 0.0
   g_nav.hasPrevYaw = false
   g_nav.isSteppedLeg = false
   g_nav.finalGoal = rawGoal
@@ -375,13 +580,15 @@ def private nav_build_path(startPos : float3; rawGoal : float3; navSeq : int) : 
 // =========================================================================
 // Human-Safe Autonomous Ground Driving Controller
 // - Detects physical WASD / Space BEFORE writing producedCT -> ZERO fighting!
-// - Caps autopilot axes at <= 0.90 so keyboard +/-1.0 is ALWAYS 100% detectable!
+// - Caps autopilot axes at <= 0.88 so keyboard +/-1.0 is ALWAYS 100% detectable!
 // - 3-Ray obstacle whiskers + yaw-rate damping + reverse steer polarity flip!
 // =========================================================================
 [es(tag=server, after=aimod_ground_nav_es)]
 def wtoffline_afcs_nav_es(act : UpdateStageInfoAct;
                           afcs__enabled : bool;
                           afcs__aimActive : bool;
+                          afcs__hullAssist : bool;
+                          afcs__hullThrottle : bool;
                           afcs__hullTurnErrRad : float;
                           var afcs__navActive : bool&;
                           afcs__navSeq : int;
@@ -390,6 +597,7 @@ def wtoffline_afcs_nav_es(act : UpdateStageInfoAct;
                           var afcs__navStatus : int&)
   if !afcs__enabled
     g_nav.wroteLastTick = false
+    g_nav.lastBrk = 0.0
     return
   let player = player_get_local()
   let hero = player != null ? getControlledUnit(*player) : null
@@ -397,6 +605,7 @@ def wtoffline_afcs_nav_es(act : UpdateStageInfoAct;
     afcs__navActive = false
     afcs__navStatus = NAV_ST_IDLE
     g_nav.wroteLastTick = false
+    g_nav.lastBrk = 0.0
     return
 
   let now = float(get_app().usefulTotalTime)
@@ -417,6 +626,7 @@ def wtoffline_afcs_nav_es(act : UpdateStageInfoAct;
     g_nav.wroteLastTick = false
     g_nav.lastThr = 0.0
     g_nav.lastStr = 0.0
+    g_nav.lastBrk = 0.0
     g_nav.lastLogAt = -10.0
   g_nav.lastSimTime = now
 
@@ -428,7 +638,7 @@ def wtoffline_afcs_nav_es(act : UpdateStageInfoAct;
     g_nav.hasPrevYaw = false
     if afcs__navStatus == NAV_ST_DRIVING || afcs__navStatus == NAV_ST_UNSTUCK
       afcs__navStatus = NAV_ST_IDLE
-    if afcs__aimActive && abs(afcs__hullTurnErrRad) > 0.045
+    if afcs__hullAssist && afcs__aimActive && abs(afcs__hullTurnErrRad) > 0.045
       var manualInput = false
       query(hero.eid) <| $ [es] (vehicle_net_phys : VehiclePhysActor)
         let mThr = ground_control_state_getAxisValue(vehicle_net_phys.phys.producedCT, EGroundControlAxis.GCA_THROTTLE)
@@ -443,24 +653,31 @@ def wtoffline_afcs_nav_es(act : UpdateStageInfoAct;
           manualInput = true
       if manualInput
         g_nav.hullTurnTimer = 0.0
+        g_nav.hullTurnOmega = 0.0
+        g_nav.hullStopBrakeUntil = -10.0
         g_nav.hasHullTurnPrevYaw = false
         g_nav.wroteLastTick = false
+        g_nav.lastBrk = 0.0
         return
       // Sign check: nav uses hullYaw = atan2(z, x) with +1.0 steer sign,
       // while core computes wishAx/barAx = atan2(-z, x), so signedErr = -afcs__hullTurnErrRad.
       let curYaw = atan2(hero.unitTm[0].z, hero.unitTm[0].x)
       let dt = clamp(act.dt, 0.005, 0.05)
-      let omegaYaw = g_nav.hasHullTurnPrevYaw ? abs(nav_wrap_rad(curYaw - g_nav.hullTurnPrevYaw)) / dt : 0.5
+      let rawOmega = g_nav.hasHullTurnPrevYaw ? clamp(nav_wrap_rad(curYaw - g_nav.hullTurnPrevYaw) / dt, -2.5, 2.5) : 0.0
+      g_nav.hullTurnOmega = g_nav.hullTurnOmega * 0.65 + rawOmega * 0.35
       g_nav.hullTurnPrevYaw = curYaw
       g_nav.hasHullTurnPrevYaw = true
-      if omegaYaw < 0.06
+      if abs(g_nav.hullTurnOmega) < 0.06
         g_nav.hullTurnTimer = min(2.0, g_nav.hullTurnTimer + dt)
       else
         g_nav.hullTurnTimer = max(0.0, g_nav.hullTurnTimer - dt * 2.0)
       let signedErr = -afcs__hullTurnErrRad
-      let strSign = signedErr >= 0.0 ? 1.0 : -1.0
-      let cmdStr = strSign * clamp(abs(signedErr) * 3.0, 0.35, 0.82)
-      let cmdThr = g_nav.hullTurnTimer >= 0.65 ? 0.48 : 0.0
+      let pd = signedErr * 2.4 - g_nav.hullTurnOmega * 0.85
+      var cmdStr = abs(pd) < 0.04 ? 0.0 : clamp(pd, -0.82, 0.82)
+      if abs(signedErr) > 0.09 && abs(g_nav.hullTurnOmega) < 0.04 && abs(cmdStr) < 0.24
+        cmdStr = signedErr >= 0.0 ? 0.24 : -0.24
+      let cmdThr = (afcs__hullThrottle && g_nav.hullTurnTimer >= 0.65 && abs(signedErr) > 0.10) ? 0.45 : 0.0
+      g_nav.hullStopBrakeUntil = now + 0.22
       query(hero.eid) <| $ [es] (var vehicle_net_phys : VehiclePhysActor&)
         vehicle_net_phys.phys.producedCT |> ground_control_state_setAutomaticTransmission(true)
         vehicle_net_phys.phys.producedCT |> ground_control_state_setCruiseControl(int8(0))
@@ -472,11 +689,41 @@ def wtoffline_afcs_nav_es(act : UpdateStageInfoAct;
         vehicle_net_phys.phys.producedCT |> ground_control_state_setAxisValue(EGroundControlAxis.GCA_HAND_BRAKE, 0.0)
       g_nav.lastThr = cmdThr
       g_nav.lastStr = cmdStr
+      g_nav.lastBrk = 0.0
       g_nav.wroteLastTick = true
       return
     g_nav.hullTurnTimer = 0.0
+    g_nav.hullTurnOmega = 0.0
     g_nav.hasHullTurnPrevYaw = false
     if g_nav.wroteLastTick
+      var manualStopBreak = false
+      query(hero.eid) <| $ [es] (vehicle_net_phys : VehiclePhysActor)
+        let mThr = ground_control_state_getAxisValue(vehicle_net_phys.phys.producedCT, EGroundControlAxis.GCA_THROTTLE)
+        let mStr = ground_control_state_getAxisValue(vehicle_net_phys.phys.producedCT, EGroundControlAxis.GCA_STEERING)
+        let mBrkL = ground_control_state_getAxisValue(vehicle_net_phys.phys.producedCT, EGroundControlAxis.GCA_BRAKE_LEFT)
+        let mBrkR = ground_control_state_getAxisValue(vehicle_net_phys.phys.producedCT, EGroundControlAxis.GCA_BRAKE_RIGHT)
+        let mHand = ground_control_state_getAxisValue(vehicle_net_phys.phys.producedCT, EGroundControlAxis.GCA_HAND_BRAKE)
+        let brkOverride = (afcs__hullAssist && g_nav.hullStopBrakeUntil > -5.0) ? (mBrkL > 0.65 || mBrkR > 0.65) : (mBrkL > 0.15 || mBrkR > 0.15)
+        if abs(mThr) > 0.15 || abs(mStr) > 0.15 || brkOverride || mHand > 0.15
+          manualStopBreak = true
+      if manualStopBreak
+        g_nav.hullStopBrakeUntil = -10.0
+        g_nav.lastThr = 0.0
+        g_nav.lastStr = 0.0
+        g_nav.lastBrk = 0.0
+        g_nav.wroteLastTick = false
+        return
+      if afcs__hullAssist && afcs__aimActive && now < g_nav.hullStopBrakeUntil
+        query(hero.eid) <| $ [es] (var vehicle_net_phys : VehiclePhysActor&)
+          vehicle_net_phys.phys.producedCT |> ground_control_state_setAxisValue(EGroundControlAxis.GCA_THROTTLE, 0.0)
+          vehicle_net_phys.phys.producedCT |> ground_control_state_setAxisValue(EGroundControlAxis.GCA_STEERING, 0.0)
+          vehicle_net_phys.phys.producedCT |> ground_control_state_setAxisValue(EGroundControlAxis.GCA_BRAKE_LEFT, 0.45)
+          vehicle_net_phys.phys.producedCT |> ground_control_state_setAxisValue(EGroundControlAxis.GCA_BRAKE_RIGHT, 0.45)
+        g_nav.lastThr = 0.0
+        g_nav.lastStr = 0.0
+        g_nav.lastBrk = 0.45
+        return
+      g_nav.hullStopBrakeUntil = -10.0
       query(hero.eid) <| $ [es] (var vehicle_net_phys : VehiclePhysActor&)
         vehicle_net_phys.phys.producedCT |> ground_control_state_setAxisValue(EGroundControlAxis.GCA_THROTTLE, 0.0)
         vehicle_net_phys.phys.producedCT |> ground_control_state_setAxisValue(EGroundControlAxis.GCA_STEERING, 0.0)
@@ -484,15 +731,19 @@ def wtoffline_afcs_nav_es(act : UpdateStageInfoAct;
         vehicle_net_phys.phys.producedCT |> ground_control_state_setAxisValue(EGroundControlAxis.GCA_BRAKE_RIGHT, 0.0)
       g_nav.lastThr = 0.0
       g_nav.lastStr = 0.0
+      g_nav.lastBrk = 0.0
       g_nav.wroteLastTick = false
     return
 
   // Never re-activate an already finished/aborted/taken-over navSeq!
   g_nav.hullTurnTimer = 0.0
+  g_nav.hullTurnOmega = 0.0
+  g_nav.hullStopBrakeUntil = -10.0
   g_nav.hasHullTurnPrevYaw = false
   if afcs__navSeq == g_nav.doneNavSeq
     afcs__navActive = false
     g_nav.wroteLastTick = false
+    g_nav.lastBrk = 0.0
     return
 
   // Reset per-nav start grace timer immediately on a new navSeq (prevents cruise-control / residual-axis false takeover!)
@@ -500,24 +751,42 @@ def wtoffline_afcs_nav_es(act : UpdateStageInfoAct;
   if isNewSeq
     g_nav.navStartAt = now
     g_nav.wroteLastTick = false
+    g_nav.lastBrk = 0.0
   let inStartGrace = isNewSeq || (now >= g_nav.navStartAt && (now - g_nav.navStartAt) < 0.35)
 
-  // STEP 1: Check for physical human WASD / Space override after short start grace window
+  // STEP 1: Check for physical human WASD / Space / independent track brake override (0-delay even during start grace)
   var humanOverride = false
-  if !inStartGrace && g_nav.wroteLastTick
-    query(hero.eid) <| $ [es] (vehicle_net_phys : VehiclePhysActor)
-      let pThr = ground_control_state_getAxisValue(vehicle_net_phys.phys.producedCT, EGroundControlAxis.GCA_THROTTLE)
-      let pStr = ground_control_state_getAxisValue(vehicle_net_phys.phys.producedCT, EGroundControlAxis.GCA_STEERING)
-      let pHand = ground_control_state_getAxisValue(vehicle_net_phys.phys.producedCT, EGroundControlAxis.GCA_HAND_BRAKE)
+  query(hero.eid) <| $ [es] (vehicle_net_phys : VehiclePhysActor)
+    let pThr = ground_control_state_getAxisValue(vehicle_net_phys.phys.producedCT, EGroundControlAxis.GCA_THROTTLE)
+    let pStr = ground_control_state_getAxisValue(vehicle_net_phys.phys.producedCT, EGroundControlAxis.GCA_STEERING)
+    let pBrkL = ground_control_state_getAxisValue(vehicle_net_phys.phys.producedCT, EGroundControlAxis.GCA_BRAKE_LEFT)
+    let pBrkR = ground_control_state_getAxisValue(vehicle_net_phys.phys.producedCT, EGroundControlAxis.GCA_BRAKE_RIGHT)
+    let pHand = ground_control_state_getAxisValue(vehicle_net_phys.phys.producedCT, EGroundControlAxis.GCA_HAND_BRAKE)
+    if inStartGrace
+      let brkHitGrace = (pBrkL >= 0.35 || pBrkR >= 0.35) && (!g_nav.wroteLastTick || pBrkL >= 0.90 || pBrkR >= 0.90 || abs(pBrkL - g_nav.lastBrk) > 0.15 || abs(pBrkR - g_nav.lastBrk) > 0.15)
+      if abs(pThr) >= 0.90 || abs(pStr) >= 0.90 || brkHitGrace || pHand >= 0.20
+        humanOverride = true
+    elif g_nav.wroteLastTick
       let keyFull = abs(pThr) >= 0.95 || abs(pStr) >= 0.95 || pHand >= 0.25
       let keyDiff = (abs(pThr) > 0.15 && abs(pThr - g_nav.lastThr) > 0.25) || (abs(pStr) > 0.15 && abs(pStr - g_nav.lastStr) > 0.25)
-      if keyFull || keyDiff
+      let brkHit = (pBrkL >= 0.25 || pBrkR >= 0.25) && (pBrkL >= 0.90 || pBrkR >= 0.90 || abs(pBrkL - g_nav.lastBrk) > 0.15 || abs(pBrkR - g_nav.lastBrk) > 0.15)
+      if keyFull || keyDiff || brkHit
         humanOverride = true
   if humanOverride
     afcs__navActive = false
     afcs__navStatus = NAV_ST_IDLE
     g_nav.doneNavSeq = afcs__navSeq
     g_nav.wroteLastTick = false
+    g_nav.lastThr = 0.0
+    g_nav.lastStr = 0.0
+    g_nav.lastBrk = 0.0
+    g_nav.stallTimer = 0.0
+    g_nav.unstuckStartAt = -10.0
+    g_nav.unstuckUntil = -10.0
+    g_nav.unstuckCount = 0
+    g_nav.pivotTimer = 0.0
+    g_nav.postUnstuckUntil = -10.0
+    g_nav.hasPrevYaw = false
     print("WTOFFLINE AFCS NAV manual_takeover_detected navSeq={afcs__navSeq}\n")
     using() <| $(var ab : DataBlock)
       add(ab, "status", "manual_takeover")
@@ -571,7 +840,7 @@ def wtoffline_afcs_nav_es(act : UpdateStageInfoAct;
     if totalDist < 10.0
       g_nav.isSteppedLeg = false
     else
-      if !nav_build_path(hPos, g_nav.finalGoal, afcs__navSeq)
+      if !nav_build_path(hPos, g_nav.finalGoal, afcs__navSeq, true)
         afcs__navActive = false
         afcs__navStatus = NAV_ST_IDLE
         g_nav.doneNavSeq = afcs__navSeq
@@ -585,6 +854,8 @@ def wtoffline_afcs_nav_es(act : UpdateStageInfoAct;
   afcs__navDistM = goalDist
 
   if (legDist < 6.5 && !g_nav.isSteppedLeg) || totalDist < 6.5
+    let arrRemDist = length(float3(afcs__navGoal.x - hPos.x, 0.0, afcs__navGoal.z - hPos.z))
+    let doneStatus = arrRemDist < 12.0 ? "arrived" : "arrived_near"
     query(hero.eid) <| $ [es] (var vehicle_net_phys : VehiclePhysActor&)
       vehicle_net_phys.phys.producedCT |> ground_control_state_setAutomaticTransmission(true)
       vehicle_net_phys.phys.producedCT |> ground_control_state_setAxisValue(EGroundControlAxis.GCA_THROTTLE, 0.0)
@@ -595,9 +866,11 @@ def wtoffline_afcs_nav_es(act : UpdateStageInfoAct;
     afcs__navStatus = NAV_ST_ARRIVED
     g_nav.doneNavSeq = afcs__navSeq
     g_nav.wroteLastTick = false
-    print("WTOFFLINE AFCS NAV arrived dist={goalDist} navSeq={afcs__navSeq}\n")
+    g_nav.lastBrk = 0.0
+    print("WTOFFLINE AFCS NAV {doneStatus} dist={goalDist} rem={arrRemDist} navSeq={afcs__navSeq}\n")
     using() <| $(var ab : DataBlock)
-      add(ab, "status", "arrived")
+      add(ab, "status", doneStatus)
+      add(ab, "remDistM", arrRemDist)
       add(ab, "navSeq", afcs__navSeq)
       hud_notify_script("wtoffline_afcs_nav_done", ab)
     return
@@ -627,6 +900,14 @@ def wtoffline_afcs_nav_es(act : UpdateStageInfoAct;
   traceray_normalized(rayOrig, dR, clearR, nTmp, NAV_HARD_RAY)
 
   // Anti-stuck monitor (never falsely stall while cleanly pivoting on open ground!)
+  if now < g_nav.unstuckStartAt || now >= g_nav.unstuckUntil
+    let progDist = length(float3(hPos.x - g_nav.progressAnchor.x, 0.0, hPos.z - g_nav.progressAnchor.z))
+    if progDist > 4.0
+      g_nav.progressAnchor = hPos
+      g_nav.unstuckCount = 0
+  else
+    g_nav.progressAnchor = hPos
+
   let movedSq = length_sq(hPos - g_nav.stallAnchor)
   if movedSq > 3.5
     g_nav.stallAnchor = hPos
@@ -644,6 +925,7 @@ def wtoffline_afcs_nav_es(act : UpdateStageInfoAct;
         afcs__navStatus = NAV_ST_IDLE
         g_nav.doneNavSeq = afcs__navSeq
         g_nav.wroteLastTick = false
+        g_nav.lastBrk = 0.0
         print("WTOFFLINE AFCS NAV stuck_abort\n")
         using() <| $(var ab : DataBlock)
           add(ab, "status", "stuck_abort")
@@ -676,6 +958,10 @@ def wtoffline_afcs_nav_es(act : UpdateStageInfoAct;
       thr = -0.85
       brk = 0.80
       str = 0.0
+    elif nav_rear_blocked(hPos, hFwd, hullYaw)
+      // Rear blocked within 3.5m: forward-turn escape instead of slamming backward into a wall
+      thr = 0.55
+      str = clamp(g_nav.unstuckDir * 0.85, -0.85, 0.85)
     else
       thr = -0.85
       // Stage 1: pull straight back 0.85s for auto-transmission reverse engagement, then invert steering in reverse
@@ -705,10 +991,16 @@ def wtoffline_afcs_nav_es(act : UpdateStageInfoAct;
     // Crisp neutral-steer pivot on tracked vehicles with wheeled fallback + reverse-turn when blocked
     if absErr > 1.10
       if clearC <= 3.5
-        // Blocked directly ahead while turning > 63 deg: reverse-turn instead of nosing into obstacle
-        g_nav.pivotTimer = 0.0
-        thr = -0.60
-        str = angErr >= 0.0 ? -0.85 : 0.85
+        if nav_rear_blocked(hPos, hFwd, hullYaw)
+          // Both front and rear tight: pivot in place instead of backing into a wall
+          g_nav.pivotTimer = 0.0
+          thr = 0.0
+          str = angErr >= 0.0 ? 0.88 : -0.88
+        else
+          // Blocked directly ahead while turning > 63 deg: reverse-turn instead of nosing into obstacle
+          g_nav.pivotTimer = 0.0
+          thr = -0.60
+          str = angErr >= 0.0 ? -0.85 : 0.85
       elif abs(vFwd) < 2.5
         g_nav.pivotTimer += dt
         if g_nav.pivotTimer >= 0.70 && abs(omegaYaw) < 0.10
@@ -737,10 +1029,10 @@ def wtoffline_afcs_nav_es(act : UpdateStageInfoAct;
       elif clearC < 9.0
         thr = 0.45
       else
-        thr = clamp(0.90 - absErr * 0.48, 0.35, 0.90)
+        thr = clamp(0.88 - absErr * 0.48, 0.35, 0.88)
 
-  // Cap below +/-0.92 so keyboard +/-1.0 is ALWAYS 100% detectable!
-  let cmdThr = clamp(thr, -0.88, 0.90)
+  // Cap below +/-0.90 so keyboard +/-1.0 is ALWAYS 100% detectable even during start grace!
+  let cmdThr = clamp(thr, -0.88, 0.88)
   let cmdStr = clamp(str, -0.88, 0.88)
   let cmdBrk = clamp(brk, 0.0, 0.85)
 
@@ -760,6 +1052,7 @@ def wtoffline_afcs_nav_es(act : UpdateStageInfoAct;
 
   g_nav.lastThr = cmdThr
   g_nav.lastStr = cmdStr
+  g_nav.lastBrk = cmdBrk
   g_nav.wroteLastTick = true
 
   if now < g_nav.lastLogAt || (now - g_nav.lastLogAt) >= 1.2
@@ -767,7 +1060,7 @@ def wtoffline_afcs_nav_es(act : UpdateStageInfoAct;
     print("WTOFFLINE AFCS NAV tick dist={goalDist} wp={g_nav.wpIdx}/{g_nav.wpCount} v={vFwd} cmd=({cmdThr},{cmdStr}) app=({appThr},{appStr}) clr=({clearL},{clearC},{clearR})\n")
 
 // =========================================================================
-// Incremental 20x20 Attackable Firing-Zone Heatmap Scanner (4 cells/frame)
+// Incremental 20x20 Attackable Firing-Zone Heatmap Scanner (3 cells/frame)
 // =========================================================================
 [es(tag=server, no_order)]
 def wtoffline_afcs_zone_es(act : UpdateStageInfoAct;
@@ -781,9 +1074,23 @@ def wtoffline_afcs_zone_es(act : UpdateStageInfoAct;
                            afcs__shellCaliber : float;
                            afcs__shellMass : float;
                            afcs__effSpeed : float;
+                           afcs__effStartSpeed : float;
                            afcs__effCx : float;
                            afcs__effCal : float;
-                           afcs__effMass : float)
+                           afcs__effMass : float;
+                           afcs__effMassEnd : float;
+                           afcs__effMassEnd1 : float;
+                           afcs__effForce : float;
+                           afcs__effTimeFire : float;
+                           afcs__effForce1 : float;
+                           afcs__effTimeFire1 : float;
+                           afcs__effFireDelay : float;
+                           afcs__effIsRocket : bool;
+                           afcs__effGuidMode : int;
+                           afcs__effMaxDist : float;
+                           afcs__effLength : float;
+                           afcs__effDistStab : float;
+                           afcs__effWdK : float)
   if !afcs__enabled || !afcs__autoZoneEnabled
     g_zone.active = false
     return
@@ -809,7 +1116,7 @@ def wtoffline_afcs_zone_es(act : UpdateStageInfoAct;
   if g_zone.lastSimTime >= 0.0 && now < g_zone.lastSimTime - 0.5
     g_zone.autoTriggerAt = -10.0
     g_zone.autoTriggeredEid = 0
-    g_zone.ackSeq = -1
+    g_zone.ackSeq = 0
     g_zone.active = false
   g_zone.lastSimTime = now
   let srcSpd = afcs__effSpeed > 20.0 ? afcs__effSpeed : afcs__shellSpeed
@@ -817,7 +1124,7 @@ def wtoffline_afcs_zone_es(act : UpdateStageInfoAct;
   let srcCal = afcs__effCal > 0.005 ? afcs__effCal : afcs__shellCaliber
   let srcMass = afcs__effMass > 0.05 ? afcs__effMass : afcs__shellMass
   let effSpd = srcSpd > 20.0 ? srcSpd : 250.0
-  let shellSig = effSpd + srcMass * 10.0 + srcCal * 1000.0 + srcCx * 100.0
+  let shellSig = effSpd + afcs__effStartSpeed * 1.3 + srcMass * 10.0 + afcs__effMassEnd * 3.1 + afcs__effMassEnd1 * 2.7 + srcCal * 1000.0 + srcCx * 100.0 + afcs__effForce * 0.01 + afcs__effTimeFire * 37.0 + afcs__effForce1 * 0.013 + afcs__effTimeFire1 * 53.0 + afcs__effFireDelay * 97.0 + afcs__effMaxDist * 0.07 + afcs__effLength * 19.0 + afcs__effDistStab * 131.0 + afcs__effWdK * 29.0 + float(afcs__effGuidMode * 500)
   let manualReq = (afcs__zoneScanSeq != g_zone.ackSeq)
   let blockedNow = (afcs__arcStatus == 4 || afcs__arcStatus == 5 || afcs__arcStatus == 1)
   let shellChanged = abs(shellSig - g_zone.lastShellSig) > 2.0
@@ -831,9 +1138,23 @@ def wtoffline_afcs_zone_es(act : UpdateStageInfoAct;
     g_zone.autoTriggerAt = now
     g_zone.lastShellSig = shellSig
     g_zone.scanSpeed = effSpd
-    g_zone.scanCx = srcCx > 0.005 ? srcCx : 0.34
+    g_zone.scanStartSpeed = afcs__effStartSpeed
+    g_zone.scanCx = srcCx > 0.005 ? srcCx : (afcs__effIsRocket ? 0.65 : 0.34)
     g_zone.scanCal = srcCal > 0.005 ? srcCal : 0.125
     g_zone.scanMass = srcMass > 0.05 ? srcMass : 25.0
+    g_zone.scanMassEnd = afcs__effMassEnd > 0.05 ? afcs__effMassEnd : g_zone.scanMass
+    g_zone.scanMassEnd1 = afcs__effMassEnd1 > 0.05 ? afcs__effMassEnd1 : g_zone.scanMassEnd
+    g_zone.scanForce = afcs__effForce
+    g_zone.scanTimeFire = afcs__effTimeFire
+    g_zone.scanForce1 = afcs__effForce1
+    g_zone.scanTimeFire1 = afcs__effTimeFire1
+    g_zone.scanFireDelay = afcs__effFireDelay
+    g_zone.scanIsRocket = afcs__effIsRocket
+    g_zone.scanGuidMode = afcs__effGuidMode
+    g_zone.scanMaxDist = afcs__effMaxDist
+    g_zone.scanLength = afcs__effLength
+    g_zone.scanDistStab = afcs__effDistStab
+    g_zone.scanWdK = afcs__effWdK > 0.001 ? afcs__effWdK : 1.0
     g_zone.active = true
     g_zone.targetEid = afcs__targetEid
     g_zone.originX = hero.pos.x
@@ -847,10 +1168,12 @@ def wtoffline_afcs_zone_es(act : UpdateStageInfoAct;
 
   if !g_zone.active
     return
+  if length(hero.vel) > 12.0
+    return
 
   let cellStep = ZONE_SPAN_M / float(ZONE_N)
   let halfSpan = ZONE_SPAN_M * 0.5
-  let endCur = min(ZONE_CELLS, g_zone.cursor + 4)
+  let endCur = min(ZONE_CELLS, g_zone.cursor + 3)
   let v0 = g_zone.scanSpeed
 
   for idx in range(g_zone.cursor, endCur)
@@ -871,7 +1194,7 @@ def wtoffline_afcs_zone_es(act : UpdateStageInfoAct;
       let hitHard = traceray_normalized(float3(wx, topY, wz), float3(0.0, -1.0, 0.0), dHard, nHard, NAV_HARD_RAY)
       let inBuilding = hitHard && (dTerr - dHard) > 1.8
       if !inBuilding
-        let solCode = zone_cell_has_firing_solution(float3(wx, gy + 2.3, wz), g_zone.targetPos, v0, g_zone.scanCx, g_zone.scanCal, g_zone.scanMass)
+        let solCode = zone_cell_has_firing_solution(float3(wx, gy + 2.3, wz), g_zone.targetPos)
         code = solCode
         if solCode == 2
           g_zone.clearCount++
@@ -894,6 +1217,7 @@ def wtoffline_afcs_zone_es(act : UpdateStageInfoAct;
     print("WTOFFLINE AFCS ZONE done target={g_zone.targetEid} clear={g_zone.clearCount} hasBest={g_zone.hasBest} v0={v0}\n")
     using() <| $(var zb : DataBlock)
       add(zb, "targetEid", g_zone.targetEid)
+      add(zb, "zoneScanSeq", g_zone.ackSeq)
       add(zb, "originX", g_zone.originX)
       add(zb, "originZ", g_zone.originZ)
       add(zb, "spanM", ZONE_SPAN_M)

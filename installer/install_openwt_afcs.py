@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 r"""Standalone one-click installer & restorer for OpenWT 2.63 AEGIS AFCS mod:
-  - autonomous_fcs_computer v4.0.0 (AEGIS 全自动火控电脑)
+  - autonomous_fcs_computer v4.1.0 (AEGIS 全自动火控电脑)
 
 Uses only the target OpenWT installation's bundled runtime/python/python.exe
 and tools/wtvromfs.py + tools/mod_native_builder.py.
@@ -13,6 +13,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -247,36 +248,84 @@ def get_mod_version() -> str:
             return ver
     except Exception:
         pass
-    return "4.0.1"
+    return "4.1.0"
 
 
-def sync_mod_payload(root: Path) -> Path:
+@contextlib.contextmanager
+def install_lock(root: Path):
+    """Simple per-OpenWT-root exclusive lockfile to prevent concurrent install/uninstall."""
+    lock_dir = root / "work"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / ".afcs_op.lock"
+    fd = None
+    try:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        except FileExistsError as exc:
+            raise RuntimeError(
+                f"检测到另一个安装/更新/卸载操作正在进行（锁文件：{lock_path}）。"
+                "若确认无其他窗口在运行，可手动删除该锁文件后重试。"
+            ) from exc
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _atomic_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.parent / f".{dst.name}.{os.getpid()}.tmp"
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def sync_mod_payload(root: Path, *, write_version: bool = True) -> Path:
     dst = root / "Mod" / MOD_ID
     dst_src = dst / "src"
-    prefs_backup: bytes | None = None
-    prefs_path = dst / "user_prefs.json"
-    if prefs_path.is_file():
-        prefs_backup = prefs_path.read_bytes()
-    if dst.exists():
-        shutil.rmtree(dst)
+    dst.mkdir(parents=True, exist_ok=True)
     dst_src.mkdir(parents=True, exist_ok=True)
+
+    # Preserve user_prefs.json and avoid rmtree(dst) so running 一键联网更新.bat from dst is safe
     for fname in ROOT_PAYLOAD_FILES:
         src_file = MOD_SRC_DIR / fname
         if not src_file.is_file():
             raise RuntimeError(f"安装包缺少文件：{src_file}")
-        shutil.copy2(src_file, dst / fname)
-    for src_name in (*GUI_FILES.values(), *GAME_FILES.values()):
+        _atomic_copy(src_file, dst / fname)
+
+    expected_src_names = set((*GUI_FILES.values(), *GAME_FILES.values()))
+    for src_name in expected_src_names:
         src_file = MOD_PAYLOAD_SRC / src_name
         if not src_file.is_file():
             raise RuntimeError(f"安装包缺少源码文件：{src_file}")
-        shutil.copy2(src_file, dst_src / src_name)
+        _atomic_copy(src_file, dst_src / src_name)
+
+    for existing in list(dst_src.iterdir()):
+        if existing.is_file() and existing.name not in expected_src_names:
+            try:
+                existing.unlink()
+            except OSError:
+                pass
+
     # Install in-place GitHub auto-updater so players can update after deleting the zip
     upd_src = PACK_DIR / "installer" / "update_openwt_afcs.py"
     ver_src = PACK_DIR / "version.json"
     if upd_src.is_file():
-        shutil.copy2(upd_src, dst / "update_openwt_afcs.py")
-    if ver_src.is_file():
-        shutil.copy2(ver_src, dst / "version.json")
+        _atomic_copy(upd_src, dst / "update_openwt_afcs.py")
+    if write_version and ver_src.is_file():
+        _atomic_copy(ver_src, dst / "version.json")
+
     in_place_bat = (
         "@echo off\r\n"
         "setlocal\r\n"
@@ -290,10 +339,16 @@ def sync_mod_payload(root: Path) -> Path:
         "echo.\r\n"
         "pause\r\n"
         "endlocal\r\n"
-    )
-    (dst / "一键联网更新.bat").write_bytes(in_place_bat.encode("ascii"))
-    if prefs_backup is not None:
-        (dst / "user_prefs.json").write_bytes(prefs_backup)
+    ).encode("ascii")
+    bat_path = dst / "一键联网更新.bat"
+    if not bat_path.is_file() or bat_path.read_bytes() != in_place_bat:
+        tmp_bat = dst / f".update_bat.{os.getpid()}.tmp"
+        try:
+            tmp_bat.write_bytes(in_place_bat)
+            os.replace(tmp_bat, bat_path)
+        except BaseException:
+            tmp_bat.unlink(missing_ok=True)
+            raise
     return dst
 
 
@@ -430,30 +485,63 @@ def run_install(root: Path, dry_run: bool) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
 
-    print("[1/4] 备份原版 gui.vromfs.bin / game.vromfs.bin（若已存在则保留最初备份）...")
-    ensure_backups(root)
+    with install_lock(root):
+        print("[1/4] 备份原版 gui.vromfs.bin / game.vromfs.bin（若已存在则保留最初备份）...")
+        ensure_backups(root)
 
-    print("[2/4] 重打包并回读校验客户端封包（game.vromfs.bin 使用 zstd=12，约需 15–30 秒）...")
-    client = root / "client"
-    tmp_gui = client / f".{GUI_NAME}.afcs.{os.getpid()}.tmp"
-    tmp_game = client / f".{GAME_NAME}.afcs.{os.getpid()}.tmp"
-    try:
-        gui_info = build_and_verify_archive(wtvromfs, builder, gui_path, gui_updates, tmp_gui, zstd_level=3)
-        game_info = build_and_verify_archive(wtvromfs, builder, game_path, game_updates, tmp_game, zstd_level=12)
-        os.replace(tmp_gui, gui_path)
-        os.replace(tmp_game, game_path)
-    except BaseException:
-        tmp_gui.unlink(missing_ok=True)
-        tmp_game.unlink(missing_ok=True)
-        raise
+        print("[2/4] 重打包并回读校验客户端封包（game.vromfs.bin 使用 zstd=12，约需 15–30 秒）...")
+        client = root / "client"
+        tmp_gui = client / f".{GUI_NAME}.afcs.{os.getpid()}.tmp"
+        tmp_game = client / f".{GAME_NAME}.afcs.{os.getpid()}.tmp"
+        rollback_gui = client / f".{GUI_NAME}.rollback.{os.getpid()}.tmp"
+        rollback_game = client / f".{GAME_NAME}.rollback.{os.getpid()}.tmp"
+        replaced_gui = False
+        replaced_game = False
+        try:
+            gui_info = build_and_verify_archive(wtvromfs, builder, gui_path, gui_updates, tmp_gui, zstd_level=3)
+            game_info = build_and_verify_archive(wtvromfs, builder, game_path, game_updates, tmp_game, zstd_level=12)
 
-    print("[3/4] 安装模组源码与配置文件到 Mod\\autonomous_fcs_computer ...")
-    sync_mod_payload(root)
+            # Re-check game is still closed right before swapping live archives
+            check_idle()
 
-    print("[4/4] 在 Mod\\config.json 中启用 autonomous_fcs_computer（保留其他模组设置）...")
-    cfg = load_mod_config(root)
-    cfg["enabled"][MOD_ID] = True
-    atomic_write_json(root / "Mod" / "config.json", cfg)
+            # Save pre-swap rollback copies for transactional failure recovery
+            shutil.copy2(gui_path, rollback_gui)
+            shutil.copy2(game_path, rollback_game)
+
+            os.replace(tmp_gui, gui_path)
+            replaced_gui = True
+            os.replace(tmp_game, game_path)
+            replaced_game = True
+
+            print("[3/4] 安装模组源码与配置文件到 Mod\\autonomous_fcs_computer ...")
+            dst_mod = sync_mod_payload(root, write_version=False)
+
+            print("[4/4] 在 Mod\\config.json 中启用 autonomous_fcs_computer（保留其他模组设置）...")
+            cfg = load_mod_config(root)
+            cfg["enabled"][MOD_ID] = True
+            atomic_write_json(root / "Mod" / "config.json", cfg)
+
+            # Commit version.json last so failed installs never claim the new version
+            ver_src = PACK_DIR / "version.json"
+            if ver_src.is_file():
+                _atomic_copy(ver_src, dst_mod / "version.json")
+        except BaseException:
+            if replaced_gui and rollback_gui.is_file():
+                try:
+                    os.replace(rollback_gui, gui_path)
+                except OSError:
+                    pass
+            if replaced_game and rollback_game.is_file():
+                try:
+                    os.replace(rollback_game, game_path)
+                except OSError:
+                    pass
+            tmp_gui.unlink(missing_ok=True)
+            tmp_game.unlink(missing_ok=True)
+            raise
+        finally:
+            rollback_gui.unlink(missing_ok=True)
+            rollback_game.unlink(missing_ok=True)
 
     ver = get_mod_version()
     report = {
@@ -482,49 +570,60 @@ def run_uninstall(root: Path) -> int:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     client = root / "client"
 
-    print(f"[卸载] 目标目录：{root}")
-    print("[1/3] 校验并还原原版 gui.vromfs.bin / game.vromfs.bin ...")
-    restored: dict[str, str] = {}
-    for name in (GUI_NAME, GAME_NAME):
-        info = manifest.get("files", {}).get(name)
-        if not isinstance(info, dict) or "sha256" not in info:
-            raise RuntimeError(f"备份清单缺少 {name} 记录。")
-        orig = backup_dir / f"{name}.orig"
-        if not orig.is_file():
-            raise RuntimeError(f"备份文件缺失：{orig}")
-        orig_sha = sha256_file(orig)
-        if orig_sha != info["sha256"]:
-            raise RuntimeError(f"备份文件哈希校验失败：{orig}")
-        target = client / name
-        tmp = client / f".{name}.restore.{os.getpid()}.tmp"
-        shutil.copy2(orig, tmp)
-        if sha256_file(tmp) != info["sha256"]:
-            tmp.unlink(missing_ok=True)
-            raise RuntimeError(f"还原临时文件校验失败：{name}")
-        os.replace(tmp, target)
-        actual = sha256_file(target)
-        if actual != info["sha256"]:
-            raise RuntimeError(f"还原后目标文件校验失败：{target}")
-        restored[name] = actual
+    with install_lock(root):
+        print(f"[卸载] 目标目录：{root}")
+        print("[1/3] 校验所有原始备份并准备还原临时文件 ...")
+        staged: list[tuple[str, Path, Path, str]] = []
+        try:
+            for name in (GUI_NAME, GAME_NAME):
+                info = manifest.get("files", {}).get(name)
+                if not isinstance(info, dict) or "sha256" not in info:
+                    raise RuntimeError(f"备份清单缺少 {name} 记录。")
+                orig = backup_dir / f"{name}.orig"
+                if not orig.is_file():
+                    raise RuntimeError(f"备份文件缺失：{orig}")
+                orig_sha = sha256_file(orig)
+                if orig_sha != info["sha256"]:
+                    raise RuntimeError(f"备份文件哈希校验失败：{orig}")
+                target = client / name
+                tmp = client / f".{name}.restore.{os.getpid()}.tmp"
+                shutil.copy2(orig, tmp)
+                if sha256_file(tmp) != info["sha256"]:
+                    tmp.unlink(missing_ok=True)
+                    raise RuntimeError(f"还原临时文件校验失败：{name}")
+                staged.append((name, tmp, target, info["sha256"]))
 
-    shutil.rmtree(backup_dir)
+            restored: dict[str, str] = {}
+            for name, tmp, target, expected_sha in staged:
+                os.replace(tmp, target)
+                actual = sha256_file(target)
+                if actual != expected_sha:
+                    raise RuntimeError(f"还原后目标文件校验失败：{target}")
+                restored[name] = actual
+        except BaseException:
+            for _n, tmp, _t, _s in staged:
+                tmp.unlink(missing_ok=True)
+            raise
 
-    print("[2/3] 移除 Mod\\autonomous_fcs_computer ...")
-    mod_dst = root / "Mod" / MOD_ID
-    removed_mod_dir = False
-    if mod_dst.exists():
-        shutil.rmtree(mod_dst)
-        removed_mod_dir = True
+        print("[2/3] 从 Mod\\config.json 移除 autonomous_fcs_computer 启用项（保留其他设置）...")
+        cfg_path = root / "Mod" / "config.json"
+        removed_cfg_key = False
+        if cfg_path.is_file():
+            cfg = load_mod_config(root)
+            if MOD_ID in cfg["enabled"]:
+                del cfg["enabled"][MOD_ID]
+                atomic_write_json(cfg_path, cfg)
+                removed_cfg_key = True
 
-    print("[3/3] 从 Mod\\config.json 移除 autonomous_fcs_computer 启用项（保留其他设置）...")
-    cfg_path = root / "Mod" / "config.json"
-    removed_cfg_key = False
-    if cfg_path.is_file():
-        cfg = load_mod_config(root)
-        if MOD_ID in cfg["enabled"]:
-            del cfg["enabled"][MOD_ID]
-            atomic_write_json(cfg_path, cfg)
-            removed_cfg_key = True
+        print("[3/3] 移除 Mod\\autonomous_fcs_computer 与原始备份 ...")
+        mod_dst = root / "Mod" / MOD_ID
+        removed_mod_dir = False
+        if mod_dst.exists():
+            shutil.rmtree(mod_dst)
+            removed_mod_dir = True
+
+        # Remove backup dir LAST so interrupted uninstalls can be retried cleanly
+        shutil.rmtree(backup_dir)
 
     report = {
         "mode": "uninstall",

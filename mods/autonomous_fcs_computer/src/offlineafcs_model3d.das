@@ -21,8 +21,8 @@ require dm
 // AEGIS AFCS v4.0 - PROGRESSIVE HD NATIVE-BVH RAYCASTER + CAD EDGE SHADER
 //   Uses native engine collres_traceray (exact hardware-like Z-buffer,
 //   zero painter's sort shattering, zero triangle truncation, zero holes):
-//   - 96x66 internal dual-layer G-buffer (exterior armor + X-ray modules)
-//   - Fast 3x3 coarse preview while orbiting -> smooth HD scanline settle
+//   - 160x112 internal dual-layer G-buffer (exterior armor + X-ray modules)
+//   - Fast 4x4 coarse preview while orbiting -> smooth HD scanline settle
 //   - 4-neighbor silhouette, depth-contour & crease CAD edge highlighting
 //   - Integer-snapped horizontal RLE render_box blitter (0.15ms static!)
 //   - Up to 512 DM nodes, live turret rotation auto-refresh, HP polling
@@ -86,6 +86,8 @@ struct M3Scalars
   lastPickSeq : int
   lastHpAt : float
   lastTurAt : float
+  lastRleAt : float
+  settledSince : float
   pickFlashAt : float
   pickFlashPos : float3
   // Progressive scan state: 0=none, 1=coarse, 2=hd, 3=done
@@ -336,7 +338,7 @@ def private m3_node_local_tm(tUnit : Unit const?; cr : CollisionResource; nodeTr
 // =========================================================================
 // Node table prep & live turret tracking
 // =========================================================================
-def private m3_clear_buffers()
+def private m3_clear_buffers(clearSpans : bool = true)
   for k in range(M3_N)
     g_eT[k] = -1.0
     g_eN[k] = float3(0.0, 0.0, -1.0)
@@ -344,7 +346,8 @@ def private m3_clear_buffers()
     g_mT[k] = -1.0
     g_mN[k] = float3(0.0, 0.0, -1.0)
     g_mNode[k] = -1
-  g_s.spCount = 0
+  if clearSpans
+    g_s.spCount = 0
 
 def private m3_reset(tUnit : Unit const?; eid : int; lockGen : int)
   g_s.inited = true
@@ -368,6 +371,8 @@ def private m3_reset(tUnit : Unit const?; eid : int; lockGen : int)
   g_s.minET = 100000.0
   g_s.maxET = 0.0
   g_s.rleDirty = false
+  g_s.lastRleAt = -10.0
+  g_s.settledSince = -10.0
   g_s.spCount = 0
   g_s.lastXray = true
   g_s.lastSelIdx = -1
@@ -527,7 +532,7 @@ def private m3_begin_scan(stage : int; yaw : float; pitch : float; sc : float;
   let r1 = clamp(int(ceil(maxV * float(M3_H))) + 2, 0, M3_H - 1)
 
   if stage == 1
-    m3_clear_buffers()
+    m3_clear_buffers(g_s.spCount <= 0)
     g_s.hdDoneRow = r0
     g_s.coarseDone = false
   else
@@ -574,7 +579,7 @@ def private m3_begin_scan(stage : int; yaw : float; pitch : float; sc : float;
   g_s.maxET = 0.0
   g_s.rleDirty = true
 
-def private m3_step_scan(tUnit : Unit const?)
+def private m3_step_scan(tUnit : Unit const?; rayBudget : int)
   if tUnit.visual == null || tUnit.visual.collisionResource == null
     return
   if g_s.stage == 1 && g_s.coarseDone
@@ -610,7 +615,7 @@ def private m3_step_scan(tUnit : Unit const?)
   let maxCol = g_s.c1
   let minCol = g_s.c0
 
-  var budget = M3_RAYS_PER_FRAME
+  var budget = rayBudget
   var row = g_s.curR
   var col = g_s.curC
   var anyWrote = false
@@ -1060,9 +1065,19 @@ def private m3_pick_try(tUnit : Unit const?; cr : CollisionResource; origL : flo
   cr |> collres_traceray(traceTm, useTree, rayOrig, rayDir, maxT, true, behFlag) <| $(is_hit : bool; isects : CollResIntersectionsType#)
     if !is_hit || length(isects) <= 0
       return
-    var bestK = 0
+    var bestK = -1
     var bestT = 100000.0
     for k in range(length(isects))
+      let nid = int(isects[k].collisionNodeId)
+      var rc = -1
+      if nid >= 0 && nid < g_s.nodeCount
+        rc = g_ncat[nid]
+      else
+        let rName = collres_get_node_name(cr, nid)
+        var rLbl = ""
+        m3_classify(to_lower(rName), false, rc, rLbl)
+      if rc < 0
+        continue
       if isects[k].intersectionT < bestT
         bestT = isects[k].intersectionT
         bestK = k
@@ -1070,6 +1085,8 @@ def private m3_pick_try(tUnit : Unit const?; cr : CollisionResource; origL : flo
       var bestModT = 100000.0
       for k in range(length(isects))
         let nid = int(isects[k].collisionNodeId)
+        if nid >= 0 && nid < g_s.nodeCount && g_ncat[nid] < 0
+          continue
         let rName = collres_get_node_name(cr, nid)
         var pc = 0
         var pLbl = ""
@@ -1079,6 +1096,8 @@ def private m3_pick_try(tUnit : Unit const?; cr : CollisionResource; origL : flo
           if hp > 0.05 && isects[k].intersectionT < bestModT
             bestModT = isects[k].intersectionT
             bestK = k
+    if bestK < 0
+      return
     picked = true
     let hitId = int(isects[bestK].collisionNodeId)
     let hitName = collres_get_node_name(cr, hitId)
@@ -1174,6 +1193,8 @@ def draw_afcs_model3d(var ctx : GuiContext&; rdata : ElemRenderData& const; rsta
   if g_s.lastT > 0.0 && now < g_s.lastT - 0.5
     g_s.lastHpAt = -10.0
     g_s.lastTurAt = -10.0
+    g_s.lastRleAt = -10.0
+    g_s.settledSince = -10.0
     g_s.pickFlashAt = -10.0
   elif g_s.lastT > 0.0
     dt = now - g_s.lastT
@@ -1255,6 +1276,12 @@ def draw_afcs_model3d(var ctx : GuiContext&; rdata : ElemRenderData& const; rsta
   let projH = 2.0 * rxz * abs(snp) * 0.82 + max(0.6, ext.y) * csp
   let wantS = min((W * 0.90) / (2.0 * rxz), (H * 0.82) / max(0.6, projH)) * clamp(data.camZoom, 0.65, 2.80)
   let scaleMoving = g_s.camScale > 0.0 && (abs(wantS - g_s.camScale) / max(1.0, wantS) >= 0.015)
+  let isMoving = camMoving || scaleMoving
+  if isMoving
+    g_s.settledSince = -10.0
+  elif g_s.settledSince < 0.0
+    g_s.settledSince = now
+  let isSettled = !isMoving && g_s.settledSince >= 0.0 && (now - g_s.settledSince) >= 0.10
   if g_s.camScale <= 0.0
     g_s.camScale = wantS
     g_s.camC = wantC
@@ -1287,20 +1314,29 @@ def draw_afcs_model3d(var ctx : GuiContext&; rdata : ElemRenderData& const; rsta
 
     if needCoarse
       m3_begin_scan(1, g_s.camYaw, g_s.camPitch, sc, camC, W, H)
-    elif g_s.stage == 1 && g_s.coarseDone && !camMoving && !scaleMoving
+    elif g_s.stage == 1 && g_s.coarseDone && isSettled
       m3_begin_scan(2, g_s.camYaw, g_s.camPitch, sc, camC, W, H)
-    elif g_s.stage == 3 && !camMoving && !scaleMoving && (now < g_s.lastTurAt || (now - g_s.lastTurAt) >= 0.60)
+    elif g_s.stage == 3 && isSettled && (now < g_s.lastTurAt || (now - g_s.lastTurAt) >= 0.60)
       g_s.lastTurAt = now
       if m3_check_turret_moved(tUnit)
         m3_begin_scan(2, g_s.camYaw, g_s.camPitch, sc, camC, W, H)
 
+    let prevStage = g_s.stage
+    let prevCoarseDone = g_s.coarseDone
+    let rayBudget = isMoving ? 180 : M3_RAYS_PER_FRAME
     if g_s.stage == 1 && !g_s.coarseDone
-      m3_step_scan(tUnit)
+      m3_step_scan(tUnit, rayBudget)
     elif g_s.stage == 2
-      m3_step_scan(tUnit)
+      m3_step_scan(tUnit, rayBudget)
 
-    if g_s.rleDirty || xray != g_s.lastXray || selNode != g_s.lastSelIdx
+    let stateChanged = (xray != g_s.lastXray) || (selNode != g_s.lastSelIdx)
+    let justFinished = (prevStage != 3 && g_s.stage == 3) || (!prevCoarseDone && g_s.coarseDone)
+    let rleDue = (now < g_s.lastRleAt) || ((now - g_s.lastRleAt) >= 0.06)
+    let scanning = (g_s.stage == 1 && !g_s.coarseDone) || (g_s.stage == 2)
+    let keepOldRle = (g_s.stage == 1 && !g_s.coarseDone && g_s.spCount > 0)
+    if stateChanged || justFinished || (!keepOldRle && g_s.rleDirty && (!scanning || rleDue))
       m3_rebuild_rle(xray, selNode)
+      g_s.lastRleAt = now
 
   // ---- font ------------------------------------------------------------------
   let fontId = data.fontId >= 0 ? data.fontId : get_font_id("hud")
@@ -1437,15 +1473,25 @@ def draw_afcs_model3d(var ctx : GuiContext&; rdata : ElemRenderData& const; rsta
     let rad = (ctx |> hdpx(4.0)) + (ctx |> hdpx(22.0)) * (1.0 - (1.0 - e) * (1.0 - e))
     ctx |> render_ellipse_aa(float2(fpx, fpy), float2(rad, rad), px1 * 1.5, m3_add(120.0, 255.0, 200.0, 0.9 * (1.0 - e)), E3DCOLOR(0x00000000))
 
-  // ---- exact click picking request (uses the exact camera on screen) ---------
+  // ---- exact click picking request (uses the exact frozen scan camera on screen) ---
   if data.pickSeq != g_s.lastPickSeq
     g_s.lastPickSeq = data.pickSeq
-    if tUnit != null && sc > 0.001
-      let pxs = ox + clamp(data.pickU, 0.0, 1.0) * W
-      let pys = oy + clamp(data.pickV, 0.0, 1.0) * H
-      let relP = right * ((pxs - cx) / sc) + up * ((cyS - pys) / sc)
-      let orig = camC + relP - fwd * 30.0
-      m3_pick(tUnit, orig, fwd, xray, data.eid, data.lockGen, now)
+    if tUnit != null
+      let useScanCam = (g_s.stage > 0 && g_s.scanScale > 0.001)
+      let pickSc = useScanCam ? g_s.scanScale : sc
+      if pickSc > 0.001
+        var pRight = right
+        var pUp = up
+        var pFwd = fwd
+        var pCamC = camC
+        if useScanCam
+          m3_cam_basis(g_s.scanYaw, g_s.scanPitch, pRight, pUp, pFwd)
+          pCamC = g_s.scanCamC
+        let pxs = ox + clamp(data.pickU, 0.0, 1.0) * W
+        let pys = oy + clamp(data.pickV, 0.0, 1.0) * H
+        let relP = pRight * ((pxs - cx) / pickSc) + pUp * ((cyS - pys) / pickSc)
+        let orig = pCamC + relP - pFwd * 30.0
+        m3_pick(tUnit, orig, pFwd, xray, data.eid, data.lockGen, now)
 
   // ---- minimal status / scan progress bar ------------------------------------
   if g_s.stage == 1 || g_s.stage == 2

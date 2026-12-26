@@ -1,6 +1,7 @@
 from "math" import fabs, floor
 from "string" import format
 from "daRg" import get_mouse_cursor_pos, set_kb_focus
+from "dagor.time" import get_time_msec
 from "eventbus" import eventbus_send
 from "%globalScripts/clientState/initialState.nut" import disableNetwork
 from "%appGlobals/tacticalMapScreenState.nut" import tacticalMapBox
@@ -39,6 +40,11 @@ let canvasState = extWatched("offlineAfcsCanvas", {
   active = false
   mapSpot = true
   worldEsp = true
+  threatAlert = true
+  threatCnt = 0
+  threatEids = []
+  hoverEid = 0
+  aimState = 0
   liveScan = false
   mmapOpen = false
   scanCnt = 0
@@ -73,14 +79,9 @@ let canvasState = extWatched("offlineAfcsCanvas", {
   impAlongM = 0.0
   impCrossM = 0.0
   impHit = false
-  fly0Valid = false
-  fly0X = 0.0
-  fly0Z = 0.0
-  fly0Eta = 0.0
-  fly1Valid = false
-  fly1X = 0.0
-  fly1Z = 0.0
-  fly1Eta = 0.0
+  flySeq = 0
+  flyCnt = 0
+  flyShells = []
   mapValid = false
   mapOx = 0.0
   mapOz = 0.0
@@ -152,6 +153,7 @@ let trajState = extWatched("offlineAfcsTraj", {
   paraY = []
   shells = []
   seq = 0
+  shellSeq = 0
 })
 
 let isTankInBattle = Computed(@() disableNetwork
@@ -334,6 +336,13 @@ function mkIcon(kind, col, px) {
     cmds = [[VECTOR_COLOR, col], [VECTOR_FILL_COLOR, col], [VECTOR_WIDTH, 0],
       [VECTOR_ELLIPSE, 38, 26, 6, 6], [VECTOR_ELLIPSE, 62, 26, 6, 6], [VECTOR_ELLIPSE, 38, 50, 6, 6],
       [VECTOR_ELLIPSE, 62, 50, 6, 6], [VECTOR_ELLIPSE, 38, 74, 6, 6], [VECTOR_ELLIPSE, 62, 74, 6, 6]]
+  else if (kind == "gear")
+    cmds = [[VECTOR_WIDTH, hdpx(1.4)], [VECTOR_COLOR, col], [VECTOR_FILL_COLOR, C_TRANS],
+      [VECTOR_ELLIPSE, 50, 50, 22, 22],
+      [VECTOR_LINE, 50, 14, 50, 26], [VECTOR_LINE, 50, 74, 50, 86],
+      [VECTOR_LINE, 14, 50, 26, 50], [VECTOR_LINE, 74, 50, 86, 50],
+      [VECTOR_LINE, 24.5, 24.5, 33, 33], [VECTOR_LINE, 67, 67, 75.5, 75.5],
+      [VECTOR_LINE, 75.5, 24.5, 67, 33], [VECTOR_LINE, 33, 67, 24.5, 75.5]]
   else
     cmds = [[VECTOR_WIDTH, w], [VECTOR_COLOR, col], [VECTOR_LINE, 36, 22, 64, 50], [VECTOR_LINE, 64, 50, 36, 78]]
   return { size = [px, px], rendObj = ROBJ_VECTOR_CANVAS, color = col, fillColor = C_TRANS, commands = cmds }
@@ -622,12 +631,14 @@ let inspPos = Watched([defaultInspPos[0], defaultInspPos[1]])
 
 let mapConsolePos = Watched(null)
 let mapInspPos = Watched(null)
+let settingsOpen = Watched(false)
 
 let mapConsoleDef = { pos = [hdpxi(10), sh(12)] }
 let mapInspDef = { pos = [sw(100) - INSP_W - hdpxi(10), sh(12)] }
 
 let burstText = Watched("1")
 let burstInputKeys = { f = "afcs_burst_in_f", m = "afcs_burst_in_m" }
+let mapHoverThrottle = { lastMs = 0, lastU = -1.0, lastV = -1.0 }
 
 let burstSyncedOnce = { done = false }
 hudState.subscribe(function(s) {
@@ -658,8 +669,27 @@ function parseBurst(s) {
 function setBurstVal(n) {
   let v = clampV(n.tointeger(), 1, 99)
   burstText.set(v.tostring())
-  eventbus_send("WTOFFLINE.afcs.setBurstCount", { count = v })
+  eventbus_send("WTOFFLINE.afcs.setBurstCount", { count = v, commit = true })
   return v
+}
+
+function attachExtraCanvasProps(canvas, c) {
+  canvas.threatAlert <- !!(c?.threatAlert ?? true)
+  let tEids = c?.threatEids ?? []
+  let tc = clampV((c?.threatCnt ?? tEids.len()).tointeger(), 0, 8)
+  canvas.threatCnt <- tc
+  for (local i = 0; i < 8; i++)
+    canvas[$"te{i}"] <- (i < tc ? (tEids?[i] ?? 0) : 0).tointeger()
+  canvas.hoverEid <- (c?.hoverEid ?? 0).tointeger()
+  canvas.aimState <- (c?.aimState ?? 0).tointeger()
+  return canvas
+}
+
+function resetAllPanelPositions() {
+  hudPos.set([defaultHudPos[0], defaultHudPos[1]])
+  inspPos.set([defaultInspPos[0], defaultInspPos[1]])
+  mapConsolePos.set(null)
+  mapInspPos.set(null)
 }
 
 function attachScanProps(canvas, c) {
@@ -746,6 +776,7 @@ function afcsWorldCanvas() {
       impHit = c?.impHit ?? false
     }
     attachScanProps(child, c)
+    attachExtraCanvasProps(child, c)
   }
   return {
     watch = [canvasState, isTankLive]
@@ -758,25 +789,35 @@ function afcsWorldCanvas() {
 // Simplified Draggable Console
 // =========================================================================
 function consoleAccent(p) {
-  if (isBlockedArc(p.arcStatus) && p.lockedEid != 0) return C_CORAL
+  let st = (p?.aimState ?? 0).tointeger()
+  if ((p?.guidMode ?? 0) >= 2) return C_AMBER
+  if (p.fireMode == 2) return C_CORAL
+  if (st == 5 || (isBlockedArc(p.arcStatus) && p.lockedEid != 0)) return C_CORAL
+  if (st == 6) return C_MINT
+  if (st == 2) return C_CYAN
+  if (st == 1 || st == 3 || st == 4) return C_AMBER
   if (p.flyingCnt > 0) return C_AMBER
-  if (p.aimActive && p.gunErrDeg <= 0.85) return C_MINT
-  if (p.aimActive) return C_AMBER
   if (p.navActive) return C_CYAN
   return C_INK3
 }
 
 function consoleBadge(p) {
+  if ((p?.guidMode ?? 0) >= 2)
+    return { txt = "制导禁用", tone = "amber" }
   if (p.fireMode == 2)
     return { txt = isBlockedArc(p.arcStatus) ? "待通视 · 持续" : "持续开火", tone = "coral" }
   if (p.salvoRemain > 0)
     return isBlockedArc(p.arcStatus)
       ? { txt = $"待通视 {p.salvoRemain}", tone = "amber" }
       : { txt = $"连射 {p.salvoRemain}", tone = "amber" }
+  let st = (p?.aimState ?? 0).tointeger()
+  if (st == 5) return { txt = "受阻", tone = "coral" }
+  if (st == 6) return { txt = "已就绪", tone = "mint" }
+  if (st == 4) return { txt = "装填中", tone = "amber" }
+  if (st == 2) return { txt = "车体转向", tone = "cyan" }
+  if (st == 3) return { txt = "稳枪中", tone = "amber" }
+  if (st == 1) return { txt = "跟踪中", tone = "amber" }
   if (p.flyingCnt > 0) return { txt = $"在途 {p.flyingCnt}", tone = "amber" }
-  if (p.lockedEid != 0 && isBlockedArc(p.arcStatus)) return { txt = "受阻", tone = "coral" }
-  if (p.aimActive && p.gunErrDeg <= 0.85) return { txt = "已对准", tone = "mint" }
-  if (p.aimActive) return { txt = "跟踪", tone = "amber" }
   if (p.navActive) return { txt = "航行", tone = "cyan" }
   return { txt = "待命", tone = "cyan" }
 }
@@ -784,7 +825,7 @@ function consoleBadge(p) {
 function mkAlignBar(p) {
   let locked = p.lockedEid != 0 && p.gunErrDeg < 90.0
   let q = locked ? clampV(1.0 - p.gunErrDeg / 4.0, 0.0, 1.0) : 0.0
-  let onTgt = locked && p.gunErrDeg <= 0.85
+  let onTgt = locked && (p?.aimState ?? 0).tointeger() == 6
   return {
     size = [FLEX, hdpx(3)]
     rendObj = ROBJ_BOX
@@ -801,6 +842,37 @@ function mkAlignBar(p) {
         transitions = BAR_TRANS
       },
       { size = [hdpx(1), hdpx(7)], vplace = ALIGN_CENTER, hplace = ALIGN_RIGHT, pos = [0, 0], rendObj = ROBJ_SOLID, color = C_INK3 }
+    ]
+  }
+}
+
+function mkStatusToast(p) {
+  let msg = p?.statusNotice ?? ""
+  let st = p?.statusTone ?? "idle"
+  if (msg == "" || st == "idle")
+    return null
+  let tone = st == "ok" ? "mint" : (st == "warn" ? "amber" : (st == "bad" ? "coral" : "cyan"))
+  let ink = st == "muted" ? C_INK2 : toneInk(tone)
+  let bg = st == "muted" ? C_WELL_HI : toneBg(tone)
+  let bd = st == "muted" ? C_HAIR : toneBd(tone)
+  return {
+    key = $"afcs_toast_{p?.noticeSeq ?? 0}"
+    size = [FLEX, SIZE_TO_CONTENT]
+    padding = [hdpx(3), hdpx(7)]
+    rendObj = ROBJ_BOX
+    borderRadius = hdpx(6)
+    fillColor = bg
+    borderColor = bd
+    borderWidth = hdpx(1)
+    flow = FLOW_HORIZONTAL
+    valign = ALIGN_CENTER
+    gap = hdpx(5)
+    clipChildren = true
+    transform = {}
+    animations = REVEAL_ANIMS
+    children = [
+      { size = [hdpxi(5), hdpxi(5)], rendObj = ROBJ_BOX, borderRadius = hdpx(2.5), fillColor = ink },
+      mkTxt(msg, ink, F_MICRO)
     ]
   }
 }
@@ -903,7 +975,7 @@ function mkFireBar(p, pre, _contentW) {
               burstText.set(v ?? "")
               let s = v == null ? "" : v.tostring()
               if (s.len() > 0)
-                eventbus_send("WTOFFLINE.afcs.setBurstCount", { count = parseBurst(s) })
+                eventbus_send("WTOFFLINE.afcs.setBurstCount", { count = parseBurst(s), commit = false })
             }
             onBlur = commitInput
             onReturn = commitInput
@@ -920,7 +992,10 @@ function mkFireBar(p, pre, _contentW) {
       ]
     }
 
-    let fireBtn = contFiring
+    let guidDisabled = (p?.guidMode ?? 0) >= 2
+    let fireBtn = guidDisabled
+      ? mkBtn($"{pre}fire_btn", "制导已禁用", @() null, { active = false, tone = "amber", size = [FLEX, hdpxi(28)], font = F_BODY })
+      : (contFiring
       ? mkBtn($"{pre}fire_btn", "停火 · 持续中", function() {
           set_kb_focus(null)
           eventbus_send("WTOFFLINE.afcs.ceaseFire", {})
@@ -949,7 +1024,7 @@ function mkFireBar(p, pre, _contentW) {
               tone = blocked ? "amber" : "mint"
               size = [FLEX, hdpxi(28)]
               font = F_BODY
-            })))
+            }))))
 
     let contBtn = mkBtn($"{pre}cont_btn", "持续", function() {
       eventbus_send("WTOFFLINE.afcs.toggleFeature", { feature = "continuousFire" })
@@ -966,7 +1041,117 @@ function mkFireBar(p, pre, _contentW) {
   }
 }
 
-function buildConsole(p, widthPx, docked, posNow, dragWatch, dragFallback) {
+function mkSettingsDrawer(p, pre) {
+  let mkGroup = @(title, rowA, rowB) {
+    size = [FLEX, SIZE_TO_CONTENT]
+    flow = FLOW_VERTICAL
+    gap = hdpx(3)
+    children = [
+      mkTxt(title, C_INK4, F_MICRO),
+      { size = [FLEX, SIZE_TO_CONTENT], flow = FLOW_HORIZONTAL, gap = hdpx(4), children = rowA },
+      rowB != null ? { size = [FLEX, SIZE_TO_CONTENT], flow = FLOW_HORIZONTAL, gap = hdpx(4), children = rowB } : null
+    ]
+  }
+  let tog = @(feat) @() eventbus_send("WTOFFLINE.afcs.toggleFeature", { feature = feat })
+  return {
+    key = $"{pre}settings_drawer"
+    size = [FLEX, SIZE_TO_CONTENT]
+    padding = [hdpx(7), hdpx(8)]
+    rendObj = ROBJ_BOX
+    borderRadius = R_CTRL
+    fillColor = C_SCREEN
+    borderColor = C_HAIR
+    borderWidth = hdpx(1)
+    flow = FLOW_VERTICAL
+    gap = hdpx(6)
+    clipChildren = true
+    transform = {}
+    animations = REVEAL_ANIMS
+    children = [
+      mkGroup("显示",
+        [
+          mkSwitch($"{pre}s_spot", "地图点亮", !!(p?.mapSpot ?? true), tog("mapSpot"), "cyan"),
+          mkSwitch($"{pre}s_esp", "世界标牌", !!(p?.worldEsp ?? true), tog("worldEsp"), "cyan")
+        ],
+        [
+          mkSwitch($"{pre}s_air", "空中目标", !!(p?.showAir ?? true), tog("showAir"), "cyan"),
+          mkSwitch($"{pre}s_thr", "炮口红圈", !!(p?.threatAlert ?? true), tog("threatAlert"), "coral")
+        ]),
+      mkGroup("火控",
+        [
+          mkSwitch($"{pre}s_aim", "自动瞄准", !!(p?.autoAim ?? true), tog("autoAim"), "mint"),
+          mkSwitch($"{pre}s_cal", "自动校准", !!(p?.autoCal ?? true), tog("autoCal"), "mint")
+        ],
+        [
+          mkSwitch($"{pre}s_zone", "自动热区", !!(p?.autoZone ?? true), tog("autoZone"), "cyan"),
+          mkSwitch($"{pre}s_nav", "自动驾驶", !!(p?.autoNav ?? true), tog("autoNav"), "cyan")
+        ]),
+      mkGroup("车体",
+        [
+          mkSwitch($"{pre}s_ha", "车体辅转", !!(p?.hullAssist ?? true), tog("hullAssist"), "amber"),
+          mkSwitch($"{pre}s_ht", "辅转给油", !!(p?.hullThrottle ?? false), tog("hullThrottle"), "amber")
+        ], null),
+      {
+        size = [FLEX, SIZE_TO_CONTENT]
+        flow = FLOW_HORIZONTAL
+        halign = ALIGN_RIGHT
+        children = mkBtn($"{pre}rst_pos", "重置窗口位置", resetAllPanelPositions, { tone = "cyan", pad = [hdpx(2), hdpx(7)] })
+      }
+    ]
+  }
+}
+
+function mkCombatStatsCard(p, pre) {
+  let fired = (p?.firedCount ?? 0).tointeger()
+  let resolved = (p?.statResolved ?? p?.statImpacts ?? 0).tointeger()
+  let pending = (p?.statPending ?? 0).tointeger()
+  let calN = (p?.calSamples ?? 0).tointeger()
+  let lastTxt = p?.lastImpTxt ?? ""
+  if (fired == 0 && resolved == 0 && pending == 0 && calN == 0 && lastTxt == "")
+    return null
+  let streak = (p?.statStreak ?? 0).tointeger()
+  let hitKind = (p?.impHitKind ?? (!!(p?.impHit ?? false) ? 2 : 0)).tointeger()
+  let ledCol = hitKind == 2 ? C_MINT : (hitKind == 1 ? C_CYAN : C_AMBER)
+  let topCol = hitKind == 2 ? C_MINT : (hitKind == 1 ? C_CYAN : C_INK2)
+  let topLbl = lastTxt != "" ? lastTxt : $"战绩 · {fired} 发"
+  let firedTxt = pending > 0 ? $"{fired}·{pending}途" : $"{fired}/{resolved}"
+  return {
+    key = $"{pre}combat_stats"
+    size = [FLEX, SIZE_TO_CONTENT]
+    padding = [hdpx(5), hdpx(7)]
+    rendObj = ROBJ_BOX
+    borderRadius = R_CTRL
+    fillColor = C_WELL
+    borderColor = C_HAIR
+    borderWidth = hdpx(1)
+    flow = FLOW_VERTICAL
+    gap = hdpx(4)
+    children = [
+      {
+        size = [FLEX, SIZE_TO_CONTENT]
+        flow = FLOW_HORIZONTAL
+        valign = ALIGN_CENTER
+        gap = hdpx(4)
+        children = [
+          mkLed(ledCol, hdpxi(5)),
+          mkTxt(topLbl, topCol, F_MICRO),
+          streak >= 2 ? mkBadge($"连中 ×{streak}", "mint") : null,
+          mkFlex(),
+          mkBtn($"{pre}stat_rst", "清统计", @() eventbus_send("WTOFFLINE.afcs.resetStats", {}), { tone = "amber", pad = [hdpx(1), hdpx(4)] }),
+          mkBtn($"{pre}cal_rst", "清校准", @() eventbus_send("WTOFFLINE.afcs.resetCal", {}), { tone = "cyan", pad = [hdpx(1), hdpx(4)] })
+        ]
+      },
+      mkStatRow([
+        mkStat("发射", firedTxt, pending > 0 ? C_AMBER : C_INK1),
+        mkStat("命中", p?.hitRateTxt ?? "--", statusCol(p?.hitRateTone ?? "dim")),
+        mkStat("均误", p?.avgErrTxt ?? "--", statusCol(p?.avgErrTone ?? "dim")),
+        mkStat("校准", p?.calShortTxt ?? "待首射", statusCol(p?.calTone ?? "dim"))
+      ], hdpxi(22))
+    ]
+  }
+}
+
+function buildConsole(p, widthPx, docked, posNow, dragWatch, dragFallback, isSettingsOpen = false) {
   let contentW = widthPx - 2 * PAD_X
   let accent = consoleAccent(p)
   let badge = consoleBadge(p)
@@ -979,7 +1164,7 @@ function buildConsole(p, widthPx, docked, posNow, dragWatch, dragFallback) {
     valign = ALIGN_CENTER
     gap = hdpx(4)
     children = [
-      mkDragArea(dragWatch, dragFallback, widthPx, hdpxi(60), [
+      mkDragArea(dragWatch, dragFallback, widthPx, hdpxi(280), [
         mkIcon("grip", C_INK4, hdpxi(11)),
         mkLed(accent, hdpxi(6)),
         mkTxt("AFCS", C_INK1, F_BODY),
@@ -988,6 +1173,7 @@ function buildConsole(p, widthPx, docked, posNow, dragWatch, dragFallback) {
       ]),
       docked ? mkBtn($"{pre}h3d", "模型", @() eventbus_send("WTOFFLINE.afcs.toggleInspector", {}), { active = p.showInspector, tone = "cyan", pad = [hdpx(2), hdpx(6)] }) : null,
       docked ? mkBtn($"{pre}hpa", "弹道", @() eventbus_send("WTOFFLINE.afcs.toggleFeature", { feature = "showParabola" }), { active = p.showParabola, tone = "amber", pad = [hdpx(2), hdpx(6)] }) : null,
+      mkIconBtn($"{pre}gear", "gear", @() settingsOpen.set(!settingsOpen.get()), isSettingsOpen),
       docked ? null : mkIconBtn($"{pre}min", "min", function() {
         hudMinimized.set(true)
         eventbus_send("WTOFFLINE.afcs.setHudMinimized", { minimized = true })
@@ -1008,6 +1194,7 @@ function buildConsole(p, widthPx, docked, posNow, dragWatch, dragFallback) {
     children = [
       mkTxt(locked ? p.lockedName : "未锁定", locked ? C_AMBER : C_INK3, F_BODY),
       mkFlex(),
+      ((p?.guidMode ?? 0) >= 2) ? mkBadge("制导禁用", "amber") : null,
       locked ? mkBtn($"{pre}unlock", "解锁", @() eventbus_send("WTOFFLINE.afcs.unlockTarget", {}), { tone = "amber", pad = [hdpx(1), hdpx(6)] }) : null,
       mkTxt($"敌 {p.enemyCount}", C_INK3, F_MICRO)
     ]
@@ -1107,7 +1294,12 @@ function buildConsole(p, widthPx, docked, posNow, dragWatch, dragFallback) {
     ]
   }
 
-  let rows = [header, targetRow, readout]
+  let rows = [header]
+  let toast = mkStatusToast(p)
+  if (toast != null)
+    rows.append(toast)
+  rows.append(targetRow)
+  rows.append(readout)
   let eta = mkEtaBanner(p)
   if (eta != null)
     rows.append(eta)
@@ -1118,6 +1310,11 @@ function buildConsole(p, widthPx, docked, posNow, dragWatch, dragFallback) {
   if (weapSeg != null)
     rows.append(weapSeg)
   rows.append(actions)
+  if (isSettingsOpen)
+    rows.append(mkSettingsDrawer(p, pre))
+  let statsCard = mkCombatStatsCard(p, pre)
+  if (statsCard != null)
+    rows.append(statsCard)
 
   return mkPanel(docked ? "afcs_console_docked" : "afcs_console_floating", widthPx, rows, { pos = posNow, accent = accent })
 }
@@ -1201,15 +1398,16 @@ function afcsHudConsole() {
   let live = isTankLive.get()
   let s = hudState.get()
   let posNow = hudPos.get()
+  let isSettingsOpen = settingsOpen.get()
   local child = null
   if (live) {
     if (!s.enabled)
       child = buildSleepPill(posNow)
     else if (s.active && s.panel != null)
-      child = hudMinimized.get() ? buildMiniPill(s.panel, posNow) : buildConsole(s.panel, PANEL_W, false, posNow, hudPos, defaultHudPos)
+      child = hudMinimized.get() ? buildMiniPill(s.panel, posNow) : buildConsole(s.panel, PANEL_W, false, posNow, hudPos, defaultHudPos, isSettingsOpen)
   }
   return {
-    watch = [hudState, isTankLive, hudPos, hudMinimized]
+    watch = [hudState, isTankLive, hudPos, hudMinimized, settingsOpen]
     size = FLEX
     children = child
   }
@@ -1394,7 +1592,7 @@ function mkModel3dPanel(docked) {
       valign = ALIGN_CENTER
       gap = hdpx(5)
       children = [
-        mkDragArea(dragWatch, dragFallback, INSP_W, hdpxi(260), [
+        mkDragArea(dragWatch, dragFallback, INSP_W, hdpxi(340), [
           mkIcon("grip", C_INK4, hdpxi(11)),
           mkTxt("模型", C_INK1, F_BODY),
           mkBadge(selName, "mint"),
@@ -1436,6 +1634,7 @@ function mkTrajPanel(docked) {
       fontSize = hdpxi(11)
       valid = true
       seq = (tr?.seq ?? 0).tointeger()
+      shellSeq = (tr?.shellSeq ?? 0).tointeger()
       horizR = (tr?.horizR ?? 0.0).tofloat()
       startY = (tr?.startY ?? 0.0).tofloat()
       tgtY = (tr?.tgtY ?? 0.0).tofloat()
@@ -1455,16 +1654,26 @@ function mkTrajPanel(docked) {
       canvas[$"p{i}"] <- (tr.paraY?[i] ?? 0.0).tofloat()
 
     local nShell = 0
+    local inFlightCnt = 0
     local nearestEta = -1.0
     foreach (s in (tr?.shells ?? [])) {
       if (!(s?.sameTgt ?? true) || nShell >= 4)
         continue
-      canvas[$"sf{nShell}"] <- (s?.frac ?? 0.0).tofloat()
-      canvas[$"se{nShell}"] <- (s?.eta ?? 0.0).tofloat()
-      canvas[$"sh{nShell}"] <- !!(s?.hit ?? false)
+      let isHit = !!(s?.hit ?? false)
       let e = (s?.eta ?? 0.0).tofloat()
-      if (!(s?.hit ?? false) && (nearestEta < 0.0 || e < nearestEta))
-        nearestEta = e
+      canvas[$"sf{nShell}"] <- (s?.frac ?? 0.0).tofloat()
+      canvas[$"sy{nShell}"] <- (s?.y ?? 0.0).tofloat()
+      canvas[$"hasSy{nShell}"] <- !!(s?.hasSy ?? false)
+      canvas[$"sr{nShell}"] <- (s?.rate ?? 0.0).tofloat()
+      canvas[$"se{nShell}"] <- e
+      canvas[$"stf{nShell}"] <- (s?.tof ?? 0.0).tofloat()
+      canvas[$"sel{nShell}"] <- (s?.elap ?? 0.0).tofloat()
+      canvas[$"sh{nShell}"] <- isHit
+      if (!isHit && e > 0.0) {
+        inFlightCnt++
+        if (nearestEta < 0.0 || e < nearestEta)
+          nearestEta = e
+      }
       nShell++
     }
     canvas.shellCnt <- nShell
@@ -1479,7 +1688,7 @@ function mkTrajPanel(docked) {
       valign = ALIGN_CENTER
       gap = hdpx(5)
       children = [
-        mkDragArea(dragWatch, dragFallback, INSP_W, hdpxi(180), [
+        mkDragArea(dragWatch, dragFallback, INSP_W, hdpxi(340), [
           mkIcon("grip", C_INK4, hdpxi(11)),
           mkTxt("弹道", C_INK1, F_BODY),
           mkFlex(),
@@ -1502,12 +1711,12 @@ function mkTrajPanel(docked) {
       children = canvas
     }
 
-    let inFlight = nShell > 0
+    let inFlight = inFlightCnt > 0
     let footer = mkStatRow([
       mkStat("射程", $"{fmtThousands((tr?.horizR ?? 0.0).tofloat())}m"),
       mkStat("飞行", format("%.1fs", (tr?.tof ?? 0.0).tofloat())),
       mkStat("仰角", format("%.1f°", (tr?.thetaDeg ?? 0.0).tofloat())),
-      mkStat(inFlight ? $"在途 {nShell}" : "状态", inFlight ? (nearestEta >= 0.0 ? format("%.1fs", nearestEta) : "命中") : "待发", inFlight ? C_AMBER : C_INK2)
+      mkStat(inFlight ? $"在途 {inFlightCnt}" : "状态", inFlight ? (nearestEta >= 0.0 ? format("%.1fs", nearestEta) : "结算") : (nShell > 0 ? "结算" : "待发"), inFlight ? C_AMBER : C_INK2)
     ], hdpxi(24))
 
     return {
@@ -1617,13 +1826,7 @@ let fnHotkeys = freeze([
   ["^F10", {
     ignoreConsumerCallback = true
     inputPassive = true
-    action = function() {
-      let p = hudState.get()?.panel
-      if ((p?.salvoRemain ?? 0) > 0 || (p?.fireMode ?? 0) == 2)
-        eventbus_send("WTOFFLINE.afcs.ceaseFire", {})
-      else
-        eventbus_send("WTOFFLINE.afcs.fireBurst", { count = parseBurst(burstText.get()), continuous = !!(p?.continuousFire ?? false) })
-    }
+    action = @() eventbus_send("WTOFFLINE.afcs.toggleFireHotkey", { count = parseBurst(burstText.get()) })
   }]
 ])
 
@@ -1671,11 +1874,12 @@ function mkMapTopBar(mx, my, mw) {
 function mkDockedConsole(leftW, cPos) {
   return function() {
     let p = hudState.get()?.panel
+    let isSettingsOpen = settingsOpen.get()
     return {
-      watch = hudState
+      watch = [hudState, settingsOpen]
       size = FLEX
       children = p != null
-        ? buildConsole(p, leftW, true, cPos, mapConsolePos, mapConsoleDef.pos)
+        ? buildConsole(p, leftW, true, cPos, mapConsolePos, mapConsoleDef.pos, isSettingsOpen)
         : null
     }
   }
@@ -1719,14 +1923,8 @@ function mkMmapGpuCanvas() {
       impAlongM = c?.impAlongM ?? 0.0
       impCrossM = c?.impCrossM ?? 0.0
       impHit = c?.impHit ?? false
-      fly0Valid = c?.fly0Valid ?? false
-      fly0X = c?.fly0X ?? 0.0
-      fly0Z = c?.fly0Z ?? 0.0
-      fly0Eta = c?.fly0Eta ?? 0.0
-      fly1Valid = c?.fly1Valid ?? false
-      fly1X = c?.fly1X ?? 0.0
-      fly1Z = c?.fly1Z ?? 0.0
-      fly1Eta = c?.fly1Eta ?? 0.0
+      flySeq = c?.flySeq ?? 0
+      flyCnt = c?.flyCnt ?? 0
       mapValid = c?.mapValid ?? false
       mapOx = c?.mapOx ?? 0.0
       mapOz = c?.mapOz ?? 0.0
@@ -1735,7 +1933,23 @@ function mkMmapGpuCanvas() {
       mapVx = c?.mapVx ?? 0.0
       mapVz = c?.mapVz ?? 1.0
     }
+    let fCnt = (c?.flyCnt ?? 0).tointeger()
+    let fList = c?.flyShells ?? []
+    for (local i = 0; i < fCnt && i < fList.len() && i < 4; i++) {
+      let s = fList[i]
+      canvas[$"ff{i}"] <- (s?.frac ?? 0.0).tofloat()
+      canvas[$"fr{i}"] <- (s?.rate ?? 0.0).tofloat()
+      canvas[$"fox{i}"] <- (s?.ox ?? 0.0).tofloat()
+      canvas[$"foz{i}"] <- (s?.oz ?? 0.0).tofloat()
+      canvas[$"ftx{i}"] <- (s?.tx ?? 0.0).tofloat()
+      canvas[$"ftz{i}"] <- (s?.tz ?? 0.0).tofloat()
+      canvas[$"fe{i}"] <- (s?.eta ?? 0.0).tofloat()
+      canvas[$"ftf{i}"] <- (s?.tof ?? 0.0).tofloat()
+      canvas[$"fel{i}"] <- (s?.elap ?? 0.0).tofloat()
+      canvas[$"fh{i}"] <- !!(s?.hit ?? false)
+    }
     attachScanProps(canvas, c)
+    attachExtraCanvasProps(canvas, c)
     return {
       watch = canvasState
       size = FLEX
@@ -1760,11 +1974,52 @@ function mapOverlay() {
       let u = (cur.x - mx).tofloat() / mw.tofloat()
       let v = (cur.y - my).tofloat() / mh.tofloat()
       if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) return
-      if (cur.y < my + hdpxi(36)) return
+      if (cur.x >= mx + mw - hdpxi(280) && cur.y <= my + hdpxi(34)) return
       if (evt.button == 0)
-        eventbus_send("WTOFFLINE.afcs.mapLeftClick", { u = u, v = v })
+        eventbus_send("WTOFFLINE.afcs.mapLeftClick", { u = u, v = v, mw = mw, mh = mh })
       else if (evt.button == 1)
         eventbus_send("WTOFFLINE.afcs.mapRightClick", { u = u, v = v })
+    }
+
+    let handleMapMove = function(evt) {
+      if (!(evt?.hit ?? false)) {
+        if (mapHoverThrottle.lastU >= 0.0) {
+          mapHoverThrottle.lastU = -1.0
+          mapHoverThrottle.lastV = -1.0
+          eventbus_send("WTOFFLINE.afcs.mapHover", { u = -1.0, v = -1.0, mw = mw, mh = mh })
+        }
+        return
+      }
+      let now = get_time_msec()
+      if (now - mapHoverThrottle.lastMs < 45) return
+      let px = evt.x
+      let py = evt.y
+      if (px >= mx + mw - hdpxi(280) && py <= my + hdpxi(34)) {
+        if (mapHoverThrottle.lastU >= 0.0) {
+          mapHoverThrottle.lastU = -1.0
+          mapHoverThrottle.lastV = -1.0
+          mapHoverThrottle.lastMs = now
+          eventbus_send("WTOFFLINE.afcs.mapHover", { u = -1.0, v = -1.0, mw = mw, mh = mh })
+        }
+        return
+      }
+      let u = (px - mx).tofloat() / mw.tofloat()
+      let v = (py - my).tofloat() / mh.tofloat()
+      if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) return
+      if (fabs(u - mapHoverThrottle.lastU) < 0.002 && fabs(v - mapHoverThrottle.lastV) < 0.002)
+        return
+      mapHoverThrottle.lastMs = now
+      mapHoverThrottle.lastU = u
+      mapHoverThrottle.lastV = v
+      eventbus_send("WTOFFLINE.afcs.mapHover", { u = u, v = v, mw = mw, mh = mh })
+    }
+
+    let handleMapHover = function(on) {
+      if (!on && mapHoverThrottle.lastU >= 0.0) {
+        mapHoverThrottle.lastU = -1.0
+        mapHoverThrottle.lastV = -1.0
+        eventbus_send("WTOFFLINE.afcs.mapHover", { u = -1.0, v = -1.0, mw = mw, mh = mh })
+      }
     }
 
     let topBarWrap = mkMapTopBar(mx, my, mw)
@@ -1802,6 +2057,8 @@ function mapOverlay() {
         }
         onDetach = function() {
           set_kb_focus(null)
+          mapHoverThrottle.lastU = -1.0
+          mapHoverThrottle.lastV = -1.0
           eventbus_send("WTOFFLINE.afcs.setMmapOpen", { open = false })
         }
         children = [
@@ -1810,11 +2067,13 @@ function mapOverlay() {
           {
             key = "afcs_mmap_click_catcher"
             size = FLEX
-            behavior = Behaviors.Button
+            behavior = [Behaviors.Button, Behaviors.ProcessPointingInput]
             stopMouse = false
             eventPassThrough = true
             skipDirPadNav = true
             onClick = handleMapPointer
+            onPointerMove = handleMapMove
+            onHover = handleMapHover
           }
         ]
       },
@@ -1827,15 +2086,14 @@ function mapOverlay() {
   return {
     watch = [isTankInBattle, isInRespawnWnd, tacticalMapBox, respawnMapBox, enabledW, mapConsolePos, mapInspPos]
     size = FLEX
-    hotkeys = live ? fnHotkeys : []
     children = content
   }
 }
 
 let hotkeysNode = @() {
   key = "afcs_passive_hotkeys"
-  watch = isTankLive
-  hotkeys = isTankLive.get() ? fnHotkeys : []
+  watch = isTankInBattle
+  hotkeys = isTankInBattle.get() ? fnHotkeys : []
 }
 
 let rootView = {
